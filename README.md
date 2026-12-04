@@ -67,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
 - 파이썬은 [python.org](https://www.python.org) 설치본(tkinter 포함)을 쓴다
 - 놓는 곳: `%APPDATA%\ClTodo\bin\` · 데이터 `%APPDATA%\ClTodo\todos.json` · 시작프로그램에 바로 가기
-- **윈도우판은 아직 실제 윈도우에서 시험하지 못했다.** 같은 코드를 맥의 Tk에서 돌려 확인했다. 문제가 있으면 이슈로 알려 주세요
+- 윈도우 11 · 파이썬 3.14에서 확인한 것(2026-12-04): 위젯 시험 9개(전체·접힘·바·캐릭터 모드, 고치기, 동시 수정), `todo.py`(한글 출력, 세 곳에서 동시에 60건 추가해도 안 잃음), 훅, 찾기·가져오기, 설치 스크립트 문법. **`install.ps1`을 끝까지 돌리는 것과 Claude Code 안에서의 동작은 아직 확인 전**이다. 문제가 있으면 이슈로 알려 주세요
 
 ### 공통
 - Claude 연결을 빼려면 `scripts/install.sh --no-claude` / `install.ps1 -NoClaude`
