@@ -158,56 +158,65 @@ def save_state(sid, d):
 
 ONBOARD = {
     # 설치할 때 터미널에서 이미 허락함 → 바로 진행
-    "consented": "[클투두 처음 설정] 사용자가 설치할 때 허락했다. 이번 대화 첫 답에서 cltodo 스킬의 「처음 설정」 절차를 "
-                 "진행한다(이미 적어 둔 할일 찾아서 목록 보여 주기 → 고른 것만 가져오기 → 프로젝트 표시).",
+    "consented": "[클투두 처음 설정] 설치 때 허락받음 → 첫 답에서 cltodo 스킬의 「처음 설정」을 진행한다.",
     # 아직 안 물어봄 → 한 번만 묻는다
-    "pending": "[클투두 처음 설정] 아직 안 했다. 이번 대화 첫 답 끝에 한 번만 물어본다: 「클투두 처음 설정을 할까요? "
-               "① 이미 적어 둔 할일(TODO.md·메모의 체크박스)을 찾아 목록으로 보여 드리고 고른 것만 가져오기 "
-               "② 할일에 프로젝트 이름 붙이기. 허락하시면 한 번에 진행해요.」 허락하면 cltodo 스킬의 「처음 설정」 절차를 따르고, "
-               "거절하면 `todo.py setup declined` 로 기록해 다시 묻지 않는다. 사용자가 급한 일을 하는 중이면 그 일을 먼저 한다.",
+    "pending": "[클투두 처음 설정] 아직 안 함 → 첫 답 끝에 한 번만 묻는다: 「클투두 처음 설정을 할까요? 이미 적어 둔 할일"
+               "(TODO.md·메모 체크박스)을 찾아 목록으로 보여 드리고 고른 것만 가져오고, 프로젝트 이름을 붙여요.」 "
+               "예 → cltodo 스킬 「처음 설정」, 아니오 → `setup declined`(다시 안 물음).",
 }
 
 
+MAX_URGENT, MAX_MINE, MAX_FULL = 15, 15, 60    # 이보다 많으면 줄여서 넣는다(토큰이 할일 수만큼 늘지 않게)
+
+
+def short(it, today, cat=False):
+    """한 항목을 가장 짧게: id 제목(마감,상태[,분류])"""
+    bits = [x for x in (due_note(it, today), STATUS.get(it.get("status"), ""),
+                        nfc(it.get("cat")) if cat else "") if x]
+    return f"{it['id']} {nfc(it.get('title'))}" + (f"({','.join(bits)})" if bits else "")
+
+
 def session_text(d, cwd=None):
+    """세션 시작 때 넣는 글. 토큰을 아끼려고 한 줄에 여러 항목을 붙이고 메모는 뺀다(메모는 `list`로 본다)."""
     today = dt.date.today().isoformat()
     proj = project_of(cwd)
     items = [it for it in d.get("items", []) if not is_done(it)]
-    urgent = sorted([it for it in items if it.get("due") and it["due"] <= today], key=lambda x: x["due"])
-    out = [f"[클투두] 사용자의 할일 위젯 — {day(today)} 기준 열린 일 {len(items)}개, 오늘·밀림 {len(urgent)}개"]
+    urgent = sorted([it for it in items if it.get("due") and it["due"] <= today], key=lambda x: x["due"], reverse=True)
+    out = [f"[클투두] {day(today)} 사용자 할일 {len(items)}개(오늘·밀림 {len(urgent)}). 형식: id 제목(마감,상태)"]
     if urgent:
-        out.append("■ 오늘·밀림")
-        out += [line(it, today, memo=True) for it in urgent]
-    cats = d.get("categories") or sorted({it.get("cat") for it in items})
-    rest_all = [it for it in items if it not in urgent]
-    mine = [it for it in rest_all if proj and nfc(it.get("project")) == proj]
+        more = f" …외 {len(urgent) - MAX_URGENT}개" if len(urgent) > MAX_URGENT else ""
+        out.append("오늘·밀림: " + " · ".join(short(it, today, cat=True) for it in urgent[:MAX_URGENT]) + more)
+    uid = {it["id"] for it in urgent}
+    rest_all = [it for it in items if it["id"] not in uid]
+    key = lambda x: (x.get("due") or "9999", nfc(x.get("title")))   # noqa: E731
+    mine = sorted([it for it in rest_all if proj and nfc(it.get("project")) == proj], key=key)
     if mine:
-        out.append(f"■ 지금 프로젝트(@{proj})")
-        out += [line(it, today) for it in sorted(mine, key=lambda x: (x.get("due") or "9999", nfc(x.get("title"))))]
-    others = [it for it in rest_all if it not in mine]
-    if len(items) > 60:      # 너무 많으면 나머지는 개수만(필요하면 todo.py list 로 읽는다)
+        more = f" …외 {len(mine) - MAX_MINE}개" if len(mine) > MAX_MINE else ""
+        out.append(f"@{proj}: " + " · ".join(short(it, today) for it in mine[:MAX_MINE]) + more)
+    mid = {it["id"] for it in mine}
+    others = [it for it in rest_all if it["id"] not in mid]
+    cats = [nfc(c) for c in (d.get("categories") or [])]
+    cats += sorted({nfc(it.get("cat")) for it in others} - set(cats))
+    if len(items) > MAX_FULL:    # 너무 많으면 나머지는 개수만(필요할 때 list 로 읽는다)
         counts = {}
         for it in others:
             counts[nfc(it.get("cat"))] = counts.get(nfc(it.get("cat")), 0) + 1
-        out.append("■ 그 밖 " + str(len(others)) + "개 — " + " · ".join(f"{k} {v}" for k, v in counts.items())
-                   + f"  (자세히: `{TODO_PY} list`)")
+        out.append(f"그 밖 {len(others)}개: " + " · ".join(f"{k} {v}" for k, v in counts.items())
+                   + " — 여기 없는 일은 `list --cat 분류`로 찾는다")
     else:
-        out.append("■ 분류별 (마감 없는 것·나중 것)")
         for c in cats:
-            rest = [it for it in others if nfc(it.get("cat")) == nfc(c)]
+            rest = sorted([it for it in others if nfc(it.get("cat")) == c], key=key)
             if rest:
-                rest.sort(key=lambda x: (x.get("due") or "9999", nfc(x.get("title"))))
-                out.append(f"{nfc(c)}:")
-                out += ["  " + line(it, today) for it in rest]
+                out.append(f"{c}: " + " · ".join(short(it, today) for it in rest))
     out.append(
-        "규칙: 대화 중 할 일이 새로 생기거나·끝나거나·상태/마감이 바뀌면 묻지 말고 "
-        f"`{TODO_PY} add|done|set|rm` 로 바로 고친다(JSON 직접 수정 금지, 날짜는 요일 계산해 확인). "
-        "사용자가 「그거 했어」처럼 말하면 제목이 아니라 맥락(메모·분류·대화 내용)으로 맞는 항목을 찾고, "
-        "후보가 둘 이상이라 헷갈릴 때만 묻는다. 고친 뒤 한 줄로 알린다. 분류 추가는 `cats add 이름`. "
-        "사용자가 「할일 반영해·정리해」라고 하거나 한꺼번에 맞춰야 할 때는 cltodo 스킬을 쓴다."
+        f"규칙: 할일이 생김·끝남·바뀜 → 묻지 말고 바로 `{TODO_PY} …` (여러 건은 && 로 한 번에, JSON 직접 수정 금지). "
+        "`done ID` · `add 분류 \"제목\" [--due 12/7|내일] [--memo …] [--project P]` · "
+        "`set ID status=하는중|기다림 due=… memo=… title=…` · `list` (메모까지). "
+        "「했어」는 제목 글자가 아니라 맥락으로 찾고, 후보가 여럿이면 고치지 말고 묻는다. 일부만 끝났으면 끝내지 말고 memo에 남은 것. "
+        "답을 기다리게 됐으면 status=기다림. 고친 뒤 한 줄로 알린다. 한꺼번에 정리·처음 설정은 cltodo 스킬."
     )
     if proj:
-        out.append(f"지금 프로젝트: {proj} — 이 프로젝트 일로 새로 넣을 때는 `add … --project \"{proj}\"` 를 붙인다"
-                   "(프로젝트와 상관없는 개인 일에는 붙이지 않는다).")
+        out.append(f"지금 프로젝트 {proj}: 이 프로젝트 일은 --project \"{proj}\" (개인 일에는 안 붙임).")
     ob = CONFIG.get("onboard", "pending")
     if ob in ONBOARD:
         out.append(ONBOARD[ob])
@@ -226,21 +235,20 @@ def diff_text(old, d):
         o = old.get(i)
         if o is None:
             if n["s"] != "done":
-                added.append(line(byid[i], today))
+                added.append(short(byid[i], today))
         elif n["s"] == "done" and o["s"] != "done":
-            done.append(f"- {n['t']}")
+            done.append(n["t"])
         elif n != o:
-            changed.append(line(byid[i], today))
+            changed.append(short(byid[i], today))
     for i, o in old.items():
         if i not in new and o["s"] != "done":
-            removed.append(f"- {o['t']}")
+            removed.append(o["t"])
     if not (added or done or changed or removed):
         return ""
-    out = ["[클투두] 지난 메시지 뒤로 바뀐 할일 (위젯이나 다른 세션에서 고친 것 포함)"]
+    out = ["[클투두] 위젯·다른 대화에서 바뀜"]
     for name, xs in (("추가", added), ("끝냄", done), ("바뀜", changed), ("지움", removed)):
-        if xs:
-            out.append(f"{name}:")
-            out += xs
+        if xs:      # 한꺼번에 많이 바뀌면(가져오기 등) 앞의 몇 개만
+            out.append(f"{name}: " + " · ".join(xs[:8]) + (f" …외 {len(xs) - 8}개" if len(xs) > 8 else ""))
     return "\n".join(out)
 
 
@@ -259,9 +267,9 @@ def nudge(sid, prompt, d):
         pass
     low = nfc(prompt).lower()
     if any(w in low for w in DONE_WORDS):
-        print("[클투두] 끝낸 일을 말한 것 같다 — 할일 목록에 맞는 항목이 있으면 맥락으로 찾아 반영한다(없으면 그냥 넘어간다).")
+        print("[클투두] 끝낸 일을 말한 듯 — 맞는 할일이 있으면 반영(없으면 넘어감).")
     elif n % 20 == 0:
-        print("[클투두] 대화가 길어졌다 — 이 대화에서 끝났거나 새로 생긴 일 중 아직 반영 안 한 것이 있으면 지금 반영한다.")
+        print("[클투두] 대화가 길어짐 — 끝났거나 새로 생긴 일 중 안 넣은 것이 있으면 지금 반영.")
 
 
 def main():

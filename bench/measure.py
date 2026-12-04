@@ -175,7 +175,7 @@ def bench_inject(model):
     prompt = "'ㅇㅋ'라고만 답해."
     off, *_ = run(prompt, model, BASE, off=True, tools=())
     rows = [{"name": "훅 끔(기준)", **off}]
-    for n in (0, 10, 30, 100):
+    for n in (0, 10, 30, 100, 300, 1000, 5000):
         on, *_ = run(prompt, model, filler(n), tools=())
         rows.append({"name": f"할일 {n}개", "delta_in": on["in_total"] - off["in_total"], **on})
         print(f"  inject {n:>3}개: +{rows[-1]['delta_in']} 토큰", flush=True)
@@ -249,10 +249,22 @@ def report(all_res):
                      f"${r['usd']:.4f} | {r['ms'] / 1000:.0f}초 |")
         L.append("")
     pl = all_res.get("plan")
-    if pl:
+    wk = all_res.get("plan_weekly_usd")
+    if pl and wk and act:
         L += ["## 4. 요금제 한도로 보면", "", pl["note"], "",
-              f"- 요금제 {pl['plan']} · 측정 전 주간 {pl['before']['all']}% → 측정 후 {pl['after']['all']}%",
-              "- 하루 치 예시(새 대화 3번 + 할일 10건 반영, Sonnet 기준 약 $0.15~0.2)는 이 측정 전체의 10분의 1도 안 된다", ""]
+              "주간 한도 추정(API 기준 환산, **Anthropic 공식 수치 아님** — 사용자들이 자기 기록으로 잰 값): "
+              + " · ".join(f"{k} 약 ${v:,}" for k, v in wk.items()) + ". 배수는 Pro 1 · Max 5 · Ultra 10.", "",
+              "하루 = 새 대화 3번 + 할일 10건 반영. 일주일 = 그 7배.", "",
+              "| 모델 | 하루 | 일주일 | " + " | ".join(f"{k} 주간 한도의" for k in wk) + " |",
+              "|---|---|---|" + "---|" * len(wk)]
+        for m, rows in act.items():
+            base = next(r for r in rows if r["ok"] is None)
+            deltas = [r["usd"] - base["usd"] for r in rows if r["ok"] is not None]
+            start = deltas[-1]                                  # 상관없는 질문 = 목록을 싣고만 있는 값
+            per = sum(deltas[:-1]) / len(deltas[:-1])           # 반영 한 건 평균
+            dayc = 3 * start + 10 * per
+            L.append(f"| {m} | ${dayc:.3f} | ${dayc * 7:.2f} | " + " | ".join(f"{dayc * 7 / v * 100:.3f}%" for v in wk.values()) + " |")
+        L += ["", "처음 설정(한 번): " + " · ".join(f"{m} ${rows[0]['usd']:.3f}" for m, rows in (st or {}).items()), ""]
     L += ["## 읽는 법", "",
           "- 「입력」이 큰 것은 클투두 때문이 아니다. Claude Code는 대화마다 시스템 프롬프트·도구 설명을 읽고(이 컴퓨터에서 약 45,000토큰), "
           "도구를 한 번 쓸 때마다 그것을 캐시에서 다시 읽는다(값은 10분의 1). 클투두 몫은 「기준 대비」 칸이다",
