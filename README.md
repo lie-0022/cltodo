@@ -52,6 +52,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 - **전체**: 맨 위 「오늘·밀린 것」(붉은 띠) → 분류별 → 끝낸 것(최근 7일)
 - **접힘**(▴): 오늘·밀린 것만, 창 높이가 내용에 맞게 줄어든다
 - **바**(—): 맨 위 한 줄만. 가장 급한 일 하나와 오늘·밀림 개수. 두 번 누르면 펴진다
+- **캐릭터**(바에서 — 한 번 더): 가장 작게. 통통 뛰는 캐릭터만 남고, 급한 일이 있으면 빨간 숫자를 단다. 누르면 전체로 쫙 펼쳐진다
 
 | 하고 싶은 것 | 방법 |
 |---|---|
@@ -97,7 +98,8 @@ python3 "$T" path                      # 데이터 파일 위치
 ## 개발
 ```bash
 scripts/build.sh --run                                  # 맥 앱 빌드하고 다시 켜기 (Sources/main.swift 한 파일)
-build/클투두.app/Contents/MacOS/ClTodo --snapshot 화면.png [--compact|--mini] [--dark]
+build/클투두.app/Contents/MacOS/ClTodo --snapshot 화면.png [--compact|--mini|--pet --phase 0.6] [--dark]
+python3 trailer/make.py                                 # 트레일러(mp4) 다시 만들기: 앱 스냅샷 + 예시 데이터, Pillow·ffmpeg 필요
 CLTODO_DATA=사본.json build/클투두.app/Contents/MacOS/ClTodo --selftest-merge   # 동시 수정 시험
 CLTODO_DATA=사본.json python3 windows/cltodo.pyw --selftest                    # Tk 위젯 시험(맥에서도 돈다)
 python3 scripts/claude_setup.py status|install|uninstall                       # Claude 훅만 넣고 빼기

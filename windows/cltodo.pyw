@@ -7,11 +7,13 @@
   pythonw cltodo.pyw            켜기
   python  cltodo.pyw --selftest 시험(시험용 데이터에서만: CLTODO_DATA 지정 필요)
 
-모드: 전체 / 접힘(오늘·밀린 것만) / 바(맨 위 한 줄)
+모드: 전체 / 접힘(오늘·밀린 것만) / 바(맨 위 한 줄) / 캐릭터(가장 작게 — 누르면 전체로 펼쳐진다)
 """
 import datetime as dt
 import json
+import math
 import os
+import time
 import sys
 import uuid
 
@@ -210,6 +212,11 @@ class App:
             r.geometry(f"{w}x{h}+{r.winfo_screenwidth() - w - 16}+40")
         r.update_idletasks()
         self.full_h = max(r.winfo_height(), 200)
+        if self.mode == "pet":
+            side = round(self.PET * self.s)
+            px, py = self.ui.get("pet_xy") or [r.winfo_x() + r.winfo_width() - side, r.winfo_y()]
+            self.ui["pre_pet_w"] = self.ui.get("pre_pet_w") or r.winfo_width()
+            r.geometry(f"{side}x{side}+{px}+{py}")
 
         self.outer = tk.Frame(r, bg=self.c["bg"])
         self.outer.pack(fill="both", expand=True, padx=1, pady=1)
@@ -265,7 +272,11 @@ class App:
             pass
 
     def _remember(self):
-        if self.mode == "full":
+        if self.mode == "pet":   # 캐릭터: 위치만 기억(펼쳤을 때의 크기로 적어 둔다)
+            w = int(self.ui.get("pre_pet_w") or 360 * self.s)
+            self.ui["geometry"] = f"{w}x{self.full_h}+{self.root.winfo_x()}+{self.root.winfo_y()}"
+            self.ui["pet_xy"] = [self.root.winfo_x(), self.root.winfo_y()]
+        elif self.mode == "full":
             self.full_h = self.root.winfo_height()
             self.ui["geometry"] = self.root.geometry()
         else:   # 접힘·바에서는 위치·폭만 기억하고 높이는 펼친 높이를 둔다
@@ -298,10 +309,133 @@ class App:
         w.bind("<Double-Button-1>", lambda e: self.mode == "mini" and self.set_mode("full"))
 
     # ---- 모드·배율
+    PET = 76          # 캐릭터 모드 창 한 변
+    KEY = "#010203"   # 윈도우에서 투명하게 뚫을 색
+
     def set_mode(self, m):
+        r, old = self.root, self.mode
+        if m == old:
+            return
+        x, y, w = r.winfo_x(), r.winfo_y(), r.winfo_width()
+        right = x + w / 2 > r.winfo_screenwidth() / 2     # 화면 오른쪽에 있으면 오른쪽 위를 붙잡고 줄이고 편다
         self.ui["mode"] = m
+        if m == "pet":
+            side = self.px(self.PET)
+            self.ui["pre_pet_w"] = w
+            r.geometry(f"{side}x{side}+{x + w - side if right else x}+{y}")
+        elif old == "pet":
+            nw = int(self.ui.get("pre_pet_w") or 360 * self.s)
+            nx = x + w - nw if right else x
+            nx = max(0, min(nx, r.winfo_screenwidth() - nw))
+            r.geometry(f"{nw}x{self.full_h}+{nx}+{y}")
         self.save_ui()
         self.render()
+
+    # ---- 캐릭터 (직접 그린 그림)
+    def show_pet(self, on):
+        r = self.root
+        if on:
+            self.outer.pack_forget()
+            bg = self.KEY if WIN else self.c["bg"]
+            if not getattr(self, "pet", None):
+                self.pet = tk.Canvas(r, highlightthickness=0, bd=0, cursor="hand2")
+                self.pet.bind("<Button-1>", self._pet_down)
+                self.pet.bind("<B1-Motion>", self._pet_move)
+                self.pet.bind("<ButtonRelease-1>", self._pet_up)
+            self.pet.configure(bg=bg)
+            r.configure(bg=bg)
+            if WIN:
+                try:
+                    r.attributes("-transparentcolor", self.KEY)
+                except tk.TclError:
+                    pass
+            self.pet.pack(fill="both", expand=True)
+            if not getattr(self, "_pet_job", None):
+                self.draw_pet()
+        else:
+            if getattr(self, "_pet_job", None):
+                r.after_cancel(self._pet_job)
+                self._pet_job = None
+            if getattr(self, "pet", None):
+                self.pet.pack_forget()
+            if WIN:
+                try:
+                    r.attributes("-transparentcolor", "")
+                except tk.TclError:
+                    pass
+            r.configure(bg=self.c["line"])
+            if not self.outer.winfo_ismapped():
+                self.outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+    def _pet_down(self, e):
+        self._pet_moved = False
+        self._px, self._py = e.x_root, e.y_root
+        self._drag_start(e)
+
+    def _pet_move(self, e):
+        if abs(e.x_root - self._px) + abs(e.y_root - self._py) > 4:
+            self._pet_moved = True
+            self._drag(e)
+
+    def _pet_up(self, e):
+        if self._pet_moved:
+            self._remember()
+        else:
+            self.set_mode("full")      # 누르면 쫙 펼친다
+
+    def draw_pet(self, t=None):
+        """숨 쉬듯 통통 뛰고, 눈을 깜빡이고, 두리번거린다. 급한 일이 있으면 빨간 숫자를 단다."""
+        cv = self.pet
+        once = t is not None
+        t = time.time() if t is None else t
+        cv.delete("all")
+        side = max(cv.winfo_width(), 40)
+        u = side / 76
+        n = len(self.store.urgent())
+        speed = 3.4 if n else 2.2
+        hop = math.sin(t * speed)
+        lift = max(0, hop) * 4.5 * u
+        sq = 1 - max(0, -hop) * 0.07
+        cx, ground = side / 2, side - 9 * u
+        bw, bh = 46 * u / sq, 40 * u * sq
+        top = ground - 7 * u - bh - lift
+        skin, dark = "#d97757", "#291f1c"
+
+        def rr(x0, y0, x1, y1, rad, fill):   # 둥근 네모
+            pts = [x0 + rad, y0, x1 - rad, y0, x1, y0, x1, y0 + rad, x1, y1 - rad, x1, y1,
+                   x1 - rad, y1, x0 + rad, y1, x0, y1, x0, y1 - rad, x0, y0 + rad, x0, y0]
+            cv.create_polygon(pts, smooth=True, fill=fill, outline="")
+        sw = (34 - lift / u * 1.6) * u
+        cv.create_oval(cx - sw / 2, ground - 2 * u, cx + sw / 2, ground + 3 * u, fill="#8a8f98", outline="")
+        for i, dx in enumerate((-10, 10)):
+            k = math.sin(t * speed + (math.pi if i else 0)) * 1.6 * u
+            fy = ground - 8 * u - lift * 0.5 + k
+            rr(cx + dx * u - 5 * u, fy, cx + dx * u + 5 * u, fy + 8 * u, 3.5 * u, skin)
+        for dx in (-1, 1):
+            wave = math.sin(t * speed + (0.8 if dx > 0 else 0)) * 3 * u
+            ax = cx + dx * (bw / 2 + 1 * u)
+            rr(ax - 4 * u, top + bh * 0.48 + wave, ax + 4 * u, top + bh * 0.48 + wave + 12 * u, 4 * u, skin)
+        rr(cx - bw / 2, top, cx + bw / 2, top + bh, 15 * u, skin)
+        blink = (t % 3.7) < 0.14
+        look = math.sin(t * 0.6) * 2.4 * u
+        ey = top + bh * 0.42
+        for dx in (-9, 9):
+            ex = cx + dx * u + look
+            if n or blink:
+                h = 1.6 * u if blink else 9 * u
+                cv.create_oval(ex - 3 * u, ey - h / 2, ex + 3 * u, ey + h / 2, fill=dark, outline="")
+            else:      # 급한 일 없음 → 눈웃음
+                cv.create_arc(ex - 4 * u, ey - 2 * u, ex + 4 * u, ey + 6 * u, start=20, extent=140,
+                              style="arc", outline=dark, width=max(2, round(2.6 * u)))
+            cv.create_oval(cx + dx * 1.8 * u - 3.5 * u + look * 0.5, ey + 6 * u,
+                           cx + dx * 1.8 * u + 3.5 * u + look * 0.5, ey + 10 * u, fill="#f29a8c", outline="")
+        if n:
+            r0 = 9 * u
+            bx, by = side - r0 - 3 * u, r0 + 3 * u
+            cv.create_oval(bx - r0, by - r0, bx + r0, by + r0, fill="#db2929", outline="white", width=max(1, round(1.5 * u)))
+            cv.create_text(bx, by, text=str(n), fill="white", font=(FONT, max(7, round(8 * u)), "bold"))
+        if not once:
+            self._pet_job = self.root.after(50, self.draw_pet)
 
     def step_scale(self, d):
         steps = [0.9, 1.0, 1.15, 1.3, 1.5]
@@ -321,6 +455,10 @@ class App:
 
     # ---- 그리기
     def render(self):
+        if self.mode == "pet":
+            self.show_pet(True)
+            return
+        self.show_pet(False)
         self.render_header()
         self.render_body()
         self.fit()
@@ -344,7 +482,8 @@ class App:
         date.pack(side="left")
         # 오른쪽부터 채운다
         if mini:
-            self.icon(h, "▢", lambda: self.set_mode("full")).pack(side="right", padx=(0, self.px(8)))
+            self.icon(h, "—", lambda: self.set_mode("pet")).pack(side="right", padx=(0, self.px(8)))
+            self.icon(h, "▢", lambda: self.set_mode("full")).pack(side="right")
         else:
             self.icon(h, "⋯", self.menu).pack(side="right", padx=(0, self.px(8)))
             self.icon(h, "—", lambda: self.set_mode("mini")).pack(side="right")
@@ -579,6 +718,7 @@ class App:
         m.add_command(label="접기 (오늘·밀린 것만)" if self.mode != "compact" else "펴기 (전체 보기)",
                       command=lambda: self.set_mode("full" if self.mode == "compact" else "compact"))
         m.add_command(label="바로 줄이기 (맨 위 한 줄만)", command=lambda: self.set_mode("mini"))
+        m.add_command(label="캐릭터로 줄이기 (가장 작게)", command=lambda: self.set_mode("pet"))
         fs = tk.Menu(m, tearoff=0)
         for v in (0.9, 1.0, 1.15, 1.3, 1.5):
             fs.add_command(label=f"{round(v * 100)}%" + ("  ✓" if abs(v - self.s) < 0.01 else ""),
@@ -673,6 +813,15 @@ def selftest():
     st.set_fields(it["id"], title="시험 항목 2")
     cur = next(i for i in core.load()["items"] if i["id"] == it["id"])
     check("바깥 수정 + 위젯 수정 둘 다 남음", cur["memo"] == "바깥에서 고침" and cur["title"] == "시험 항목 2")
+    app.set_mode("pet")
+    app.root.update()
+    app.draw_pet(0.6)
+    check("캐릭터 모드: 창이 정사각형으로 줄어듦", abs(app.root.winfo_width() - app.px(App.PET)) <= 2
+          and len(app.pet.find_all()) > 5)
+    app._pet_down(type("E", (), {"x_root": 10, "y_root": 10})())
+    app._pet_up(None)
+    app.root.update()
+    check("캐릭터 누르면 전체로 펼쳐짐", app.mode == "full" and app.root.winfo_width() >= app.px(260))
     for mode in ("compact", "mini", "full"):
         app.set_mode(mode)
         app.root.update()

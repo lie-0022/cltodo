@@ -97,6 +97,7 @@ enum Size {
     static let check: CGFloat = 17
     static let minWidth: CGFloat = 260   // 창 최소 폭(배율 곱함)
     static let defaultWidth: CGFloat = 360
+    static let pet: CGFloat = 76         // 캐릭터 모드 창 한 변(배율 곱함)
 }
 
 // MARK: - 데이터
@@ -418,6 +419,8 @@ final class UIState: ObservableObject {
     @Published var compact: Bool { didSet { if persist { UserDefaults.standard.set(compact, forKey: "compact") } } }
     /// 바 모드: 맨 위 한 줄(제목·개수·가장 급한 일 한 개)만 남긴다
     @Published var mini: Bool { didSet { if persist { UserDefaults.standard.set(mini, forKey: "mini") } } }
+    /// 캐릭터 모드: 가장 작게 — 움직이는 캐릭터만 남고, 누르면 전체로 펼쳐진다
+    @Published var pet: Bool { didSet { if persist { UserDefaults.standard.set(pet, forKey: "pet") } } }
     @Published var collapsed: Set<String> {
         didSet { if persist { UserDefaults.standard.set(Array(collapsed), forKey: "collapsedCats") } }
     }
@@ -432,9 +435,17 @@ final class UIState: ObservableObject {
         let d = UserDefaults.standard
         compact = persist ? d.bool(forKey: "compact") : false
         mini = persist ? d.bool(forKey: "mini") : false
+        pet = persist ? d.bool(forKey: "pet") : false
         collapsed = Set(persist ? (d.stringArray(forKey: "collapsedCats") ?? []) : [])
         let sv = d.double(forKey: "scale")
         scale = (persist && sv > 0) ? sv : 1.0
+    }
+
+    /// 캐릭터를 눌렀을 때: 전체 목록으로 쫙 펼친다
+    func expandFromPet() {
+        compact = false
+        mini = false
+        pet = false
     }
 
     func toggle(_ cat: String) {
@@ -956,6 +967,7 @@ struct Header: View {
                 iconButton("minus", "바로 줄이기 (맨 위 한 줄만)") { ui.mini = true }
             } else {
                 iconButton("rectangle.expand.vertical", "바 펴기") { ui.mini = false }
+                iconButton("minus", "더 줄이기 (캐릭터만)") { ui.pet = true }
             }
         }
         .padding(.horizontal, 14 * s)
@@ -966,6 +978,101 @@ struct Header: View {
     }
 }
 
+/// 캐릭터 모드의 친구 — 숨 쉬듯 통통 뛰고, 눈을 깜빡이고, 두리번거린다.
+/// 급한 일이 있으면 빨간 숫자를 달고 조금 더 바쁘게 움직이고, 없으면 눈웃음을 짓는다. (직접 그린 그림, 외부 이미지 없음)
+struct Buddy: View {
+    let urgent: Int
+    var phase: Double? = nil     // 그림 저장·시험용: 시각을 고정
+    @Environment(\.uiScale) private var s
+
+    var body: some View {
+        Group {
+            if let p = phase {
+                figure(p)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 24)) { ctx in
+                    figure(ctx.date.timeIntervalSinceReferenceDate)
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if urgent > 0 {
+                Text("\(urgent)")
+                    .font(.system(size: 11 * s, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5 * s)
+                    .frame(minWidth: 18 * s, minHeight: 18 * s)
+                    .background(Capsule().fill(Color(red: 0.86, green: 0.16, blue: 0.16)))
+                    .overlay(Capsule().stroke(.white, lineWidth: 1.5))
+                    .padding(3 * s)
+            }
+        }
+    }
+
+    private func figure(_ t: Double) -> some View {
+        Canvas { g, size in
+            let u = min(size.width, size.height) / 76       // 76pt 기준으로 그린다
+            let busy = urgent > 0
+            let speed = busy ? 3.4 : 2.2
+            let hop = sin(t * speed)                        // -1…1
+            let lift = max(0, hop) * 4.5 * u                // 위로 통통
+            let squash = 1 - max(0, -hop) * 0.07            // 내려앉을 때 살짝 납작
+            let cx = size.width / 2
+            let ground = size.height - 9 * u
+            let bw = 46 * u / squash, bh = 40 * u * squash
+            let top = ground - 7 * u - bh - lift
+            let bodyRect = CGRect(x: cx - bw / 2, y: top, width: bw, height: bh)
+            let skin = Color(red: 0.85, green: 0.47, blue: 0.34)
+            let dark = Color(red: 0.16, green: 0.12, blue: 0.11)
+
+            // 바닥 그림자(뛰면 작아진다)
+            let sw = (34 - lift / u * 1.6) * u
+            g.fill(Path(ellipseIn: CGRect(x: cx - sw / 2, y: ground - 2 * u, width: sw, height: 5 * u)),
+                   with: .color(.black.opacity(0.18)))
+            // 발 두 개(번갈아 까딱)
+            for (i, dx) in [-10.0, 10.0].enumerated() {
+                let k = sin(t * speed + (i == 0 ? 0 : .pi)) * 1.6 * u
+                g.fill(Path(roundedRect: CGRect(x: cx + dx * u - 5 * u, y: ground - 8 * u - lift * 0.5 + k,
+                                                width: 10 * u, height: 8 * u), cornerRadius: 3.5 * u),
+                       with: .color(skin.opacity(0.92)))
+            }
+            // 팔(몸 옆에서 흔들)
+            for dx in [-1.0, 1.0] {
+                let wave = sin(t * speed * 1.0 + (dx > 0 ? 0.8 : 0)) * 3 * u
+                g.fill(Path(roundedRect: CGRect(x: cx + dx * (bw / 2 + 1 * u) - 4 * u, y: top + bh * 0.48 + wave,
+                                                width: 8 * u, height: 12 * u), cornerRadius: 4 * u),
+                       with: .color(skin))
+            }
+            // 몸
+            g.fill(Path(roundedRect: bodyRect, cornerRadius: 15 * u), with: .color(skin))
+            g.fill(Path(roundedRect: bodyRect.insetBy(dx: 6 * u, dy: 5 * u).offsetBy(dx: -3 * u, dy: -3 * u),
+                        cornerRadius: 10 * u), with: .color(.white.opacity(0.10)))
+            // 눈: 3.7초마다 깜빡, 천천히 좌우를 본다
+            let blink = t.truncatingRemainder(dividingBy: 3.7) < 0.14
+            let look = sin(t * 0.6) * 2.4 * u
+            let ey = top + bh * 0.42
+            for dx in [-9.0, 9.0] {
+                let ex = cx + dx * u + look
+                if busy || blink {
+                    let h = blink ? 1.6 * u : 9 * u
+                    g.fill(Path(roundedRect: CGRect(x: ex - 3 * u, y: ey - h / 2, width: 6 * u, height: h),
+                                cornerRadius: min(3 * u, h / 2)), with: .color(dark))
+                } else {   // 급한 일 없음 → 눈웃음(∩)
+                    var p = Path()
+                    p.addArc(center: CGPoint(x: ex, y: ey + 2 * u), radius: 4 * u,
+                             startAngle: .degrees(200), endAngle: .degrees(340), clockwise: false)
+                    g.stroke(p, with: .color(dark), style: StrokeStyle(lineWidth: 2.6 * u, lineCap: .round))
+                }
+            }
+            // 볼
+            for dx in [-16.0, 16.0] {
+                g.fill(Path(ellipseIn: CGRect(x: cx + dx * u - 3.5 * u + look * 0.5, y: ey + 6 * u, width: 7 * u, height: 4 * u)),
+                       with: .color(Color(red: 1, green: 0.62, blue: 0.55).opacity(0.75)))
+            }
+        }
+    }
+}
+
 struct RootView: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var ui: UIState
@@ -973,6 +1080,21 @@ struct RootView: View {
 
     var body: some View {
         let s = CGFloat(ui.scale)
+        if ui.pet {
+            Buddy(urgent: store.urgent.count)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture { ui.expandFromPet() }
+                .help(store.urgent.isEmpty ? "눌러서 펴기"
+                      : store.urgent.map { "· " + $0.title }.joined(separator: "\n"))
+                .ignoresSafeArea()
+                .environment(\.uiScale, s)
+        } else {
+            panelBody(s)
+        }
+    }
+
+    private func panelBody(_ s: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Header(store: store, ui: ui)
             if let p = store.problem {
@@ -1092,6 +1214,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     let testMode: Bool
     var panel: TodoPanel!
     var hosting: NSHostingView<RootView>!
+    var backdrop: NSVisualEffectView!              // 캐릭터 모드에서는 숨겨 창을 투명하게 한다
+    private var prePetWidth = CGFloat(UserDefaults.standard.double(forKey: "prePetWidth"))
+    /// 창이 지금 캐릭터 크기인지(다음에 켤 때도 기억 — 켜자마자 펼쳐야 하는지 알려고)
+    private var petSized = UserDefaults.standard.bool(forKey: "petSized") {
+        didSet { if !testMode { UserDefaults.standard.set(petSized, forKey: "petSized") } }
+    }
     var measurer: NSHostingController<RootView>!   // 접힘 모드 높이 재기용(창에 안 붙임)
     var statusItem: NSStatusItem!
     private var bag = Set<AnyCancellable>()
@@ -1126,6 +1254,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             .sink { [weak self] _ in self?.applyMode() }
             .store(in: &bag)
         ui.$mini
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.applyMode() }
+            .store(in: &bag)
+        ui.$pet
             .dropFirst()
             .removeDuplicates()
             .receive(on: RunLoop.main)
@@ -1172,7 +1306,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         p.standardWindowButton(.closeButton)?.isHidden = true
         p.standardWindowButton(.miniaturizeButton)?.isHidden = true
         p.standardWindowButton(.zoomButton)?.isHidden = true
-        p.minSize = NSSize(width: Size.minWidth * s, height: 80)
+        // 캐릭터 크기로 저장된 창을 되살릴 때 최소 크기에 걸려 늘어나지 않게
+        p.minSize = (petSized && !testMode) ? NSSize(width: 40, height: 40) : NSSize(width: Size.minWidth * s, height: 80)
         p.delegate = self
 
         let fx = NSVisualEffectView()
@@ -1182,14 +1317,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let host = NSHostingView(rootView: RootView(store: store, ui: ui))
         host.sizingOptions = []                   // 창 크기는 직접 정한다(가장자리 끌어 자유롭게)
         host.translatesAutoresizingMaskIntoConstraints = false
-        fx.addSubview(host)
-        NSLayoutConstraint.activate([
-            host.leadingAnchor.constraint(equalTo: fx.leadingAnchor),
-            host.trailingAnchor.constraint(equalTo: fx.trailingAnchor),
-            host.topAnchor.constraint(equalTo: fx.topAnchor),
-            host.bottomAnchor.constraint(equalTo: fx.bottomAnchor),
-        ])
-        p.contentView = fx
+        let box = NSView()
+        fx.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(fx)
+        box.addSubview(host)
+        for v in [fx, host] as [NSView] {
+            NSLayoutConstraint.activate([
+                v.leadingAnchor.constraint(equalTo: box.leadingAnchor),
+                v.trailingAnchor.constraint(equalTo: box.trailingAnchor),
+                v.topAnchor.constraint(equalTo: box.topAnchor),
+                v.bottomAnchor.constraint(equalTo: box.bottomAnchor),
+            ])
+        }
+        p.contentView = box
+        backdrop = fx
         p.alphaValue = opacity
 
         panel = p
@@ -1243,6 +1384,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         menu.addItem(menuItem(panel.isVisible ? "위젯 숨기기" : "위젯 보이기", #selector(toggleVisible)))
         menu.addItem(menuItem(ui.compact ? "펴기 (전체 보기)" : "접기 (오늘·밀린 것만)", #selector(toggleCompact)))
         menu.addItem(menuItem(ui.mini ? "바 펴기" : "바로 줄이기 (맨 위 한 줄만)", #selector(toggleMini)))
+        menu.addItem(menuItem(ui.pet ? "캐릭터 펴기 (전체 보기)" : "캐릭터로 줄이기 (가장 작게)", #selector(togglePet)))
 
         let fs = NSMenuItem(title: "글자 크기 (⌘= ⌘- ⌘0)", action: nil, keyEquivalent: "")
         let fsSub = NSMenu()
@@ -1285,8 +1427,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func toggleVisible() {
         if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
     }
-    @objc private func toggleCompact() { ui.compact.toggle() }
-    @objc private func toggleMini() { ui.mini.toggle() }
+    @objc private func toggleCompact() { if ui.pet { ui.pet = false }; ui.compact.toggle() }
+    @objc private func toggleMini() { if ui.pet { ui.pet = false }; ui.mini.toggle() }
+    @objc private func togglePet() { if ui.pet { ui.expandFromPet() } else { ui.pet = true } }
     @objc private func chooseScale(_ sender: NSMenuItem) {
         if let v = sender.representedObject as? Double { setScale(v) }
     }
@@ -1320,6 +1463,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         let old = ui.scale
         guard abs(old - v) > 0.001 else { return }
         ui.scale = v
+        if ui.pet {   // 캐릭터 모드: 캐릭터 크기만 바뀐다. 펼칠 폭은 같은 비율로 기억
+            prePetWidth *= CGFloat(v / old)
+            applyMode()
+            return
+        }
         panel.minSize = NSSize(width: Size.minWidth * CGFloat(v), height: ui.mini ? 24 : 80)
         // 창도 같은 비율로 키운다. 화면 오른쪽에 붙어 있으면 오른쪽 위 기준, 아니면 왼쪽 위 기준
         let factor = CGFloat(v / old)
@@ -1342,7 +1490,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     // MARK: 창 높이
 
     /// 접힘·바 모드는 창 높이를 내용에 맞춘다
-    private var fitsContent: Bool { ui.compact || ui.mini }
+    private var fitsContent: Bool { (ui.compact || ui.mini) && !ui.pet }
+
+    private var screenFrame: NSRect {
+        (panel.screen ?? NSScreen.main)?.visibleFrame ?? panel.frame
+    }
+
+    /// 캐릭터 모드는 창 틀·배경·그림자를 없애 캐릭터만 떠 있게 한다
+    private func setPetChrome(_ on: Bool) {
+        backdrop.isHidden = on
+        panel.isOpaque = !on
+        panel.backgroundColor = on ? .clear : .windowBackgroundColor
+        panel.hasShadow = !on
+        panel.invalidateShadow()
+    }
 
     private func refresh() {
         let n = store.urgent.count
@@ -1351,7 +1512,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func applyMode() {
-        panel.minSize = NSSize(width: Size.minWidth * CGFloat(ui.scale), height: ui.mini ? 24 : 80)
+        let s = CGFloat(ui.scale)
+        let sc = screenFrame
+        let f = panel.frame
+        let anchorRight = f.midX > sc.midX          // 화면 오른쪽에 있으면 오른쪽 위 모서리를 붙잡고 줄이고 편다
+        if ui.pet {
+            let side = Size.pet * s
+            let entering = !petSized
+            if entering {                           // 펼친 상태에서 들어옴 → 돌아올 폭을 기억
+                prePetWidth = f.width
+                if !testMode { UserDefaults.standard.set(Double(prePetWidth), forKey: "prePetWidth") }
+            }
+            panel.minSize = NSSize(width: 40, height: 40)
+            panel.setFrame(NSRect(x: anchorRight ? f.maxX - side : f.minX, y: f.maxY - side, width: side, height: side),
+                           display: true, animate: !testMode && entering)
+            petSized = true
+            setPetChrome(true)
+            return
+        }
+        setPetChrome(false)
+        panel.minSize = NSSize(width: Size.minWidth * s, height: ui.mini ? 24 : 80)
+        if petSized {                               // 캐릭터에서 나옴 → 쫙 펼친다
+            petSized = false
+            let w = min(prePetWidth >= Size.minWidth * s ? prePetWidth : Size.defaultWidth * s, sc.width)
+            let h = min(fitsContent ? max(f.height, 60) : (expandedHeight >= 160 ? expandedHeight : 600), sc.height)
+            var nf = NSRect(x: anchorRight ? f.maxX - w : f.minX, y: f.maxY - h, width: w, height: h)
+            nf.origin.x = max(sc.minX, min(nf.origin.x, sc.maxX - w))
+            nf.origin.y = max(sc.minY, min(nf.origin.y, sc.maxY - h))
+            panel.setFrame(nf, display: true, animate: !testMode)
+        }
         if fitsContent {
             fitCompactSoon()
         } else {
@@ -1381,6 +1570,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
+        if ui.pet { applyMode(); return }           // 캐릭터는 늘 정사각형
         if fitsContent {
             fitCompactSoon()
         } else {
@@ -1440,7 +1630,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
 // MARK: - 확인용 그림 (--snapshot <png> [--compact] [--dark] [--scale 1.3] [--width 360])
 
 @MainActor
-func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, dark: Bool, scale: Double, width: CGFloat, store: TodoStore) -> Bool {
+func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, pet: Bool = false, phase: Double = 0.6, dark: Bool, scale: Double, width: CGFloat, store: TodoStore) -> Bool {
     let app = NSApplication.shared
     let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
     app.appearance = appearance
@@ -1448,9 +1638,17 @@ func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, dark: Bo
     ui.compact = compact
     ui.mini = mini
     ui.scale = scale
-    let view = RootView(store: store, ui: ui, snapshot: true)
-        .frame(width: width * CGFloat(scale))
-        .environment(\.colorScheme, dark ? .dark : .light)
+    let view = Group {
+        if pet {
+            Buddy(urgent: store.urgent.count, phase: phase)
+                .frame(width: Size.pet * CGFloat(scale), height: Size.pet * CGFloat(scale))
+                .environment(\.uiScale, CGFloat(scale))
+        } else {
+            RootView(store: store, ui: ui, snapshot: true)
+                .frame(width: width * CGFloat(scale))
+        }
+    }
+    .environment(\.colorScheme, dark ? .dark : .light)
     let r = ImageRenderer(content: view)
     r.scale = 2
     var image: CGImage?
@@ -1530,7 +1728,8 @@ func argValue(_ name: String) -> String? {
 
 if let out = argValue("--snapshot") {
     let ok = MainActor.assumeIsolated {
-        renderSnapshot(to: out, compact: args.contains("--compact"), mini: args.contains("--mini"), dark: args.contains("--dark"),
+        renderSnapshot(to: out, compact: args.contains("--compact"), mini: args.contains("--mini"), pet: args.contains("--pet"),
+                       phase: argValue("--phase").flatMap(Double.init) ?? 0.6, dark: args.contains("--dark"),
                        scale: argValue("--scale").flatMap(Double.init) ?? 1.0,
                        width: CGFloat(argValue("--width").flatMap(Double.init) ?? Double(Size.defaultWidth)),
                        store: store)
