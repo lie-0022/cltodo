@@ -4,6 +4,9 @@
   claude_setup.py install [--hook 경로] [--settings 경로]   훅 2개 등록(이미 있으면 경로만 맞춤)
   claude_setup.py uninstall [--settings 경로]               클투두 훅만 지움(다른 훅은 그대로)
   claude_setup.py status [--settings 경로]
+  claude_setup.py allow [--todo 경로]      todo.py 실행을 물어보지 않고 허용하는 규칙 추가(사용자가 직접 실행)
+  claude_setup.py disallow                 그 규칙 지움
+  claude_setup.py skill install|uninstall [--skill 폴더]   cltodo 스킬을 ~/.claude/skills/cltodo 에 놓기/지우기
 
 고치기 전에 settings.json 옆에 백업(settings.json.bak-클투두-날짜시각)을 남긴다.
 """
@@ -61,12 +64,61 @@ def strip(hooks):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["install", "uninstall", "status"])
+    ap.add_argument("cmd", choices=["install", "uninstall", "status", "allow", "disallow", "skill"])
+    ap.add_argument("sub", nargs="?")
+    ap.add_argument("--todo", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.py"))
+    ap.add_argument("--skill", default=None, help="SKILL.md 가 있는 폴더")
     ap.add_argument("--hook", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_hook.py"))
     ap.add_argument("--settings", default=os.path.expanduser("~/.claude/settings.json"))
     a = ap.parse_args()
 
+    if a.cmd == "skill":
+        dest = os.path.join(os.path.dirname(a.settings), "skills", "cltodo")
+        if a.sub == "uninstall":
+            shutil.rmtree(dest, ignore_errors=True)
+            print("cltodo 스킬: 지웠어요")
+            return
+        here = os.path.dirname(os.path.abspath(__file__))
+        src = a.skill or next((p for p in (os.path.join(here, "skill"), os.path.join(here, "..", "skill"))
+                               if os.path.exists(os.path.join(p, "SKILL.md"))), None)
+        if not src:
+            sys.exit("SKILL.md 를 못 찾았어요 (--skill 폴더)")
+        os.makedirs(dest, exist_ok=True)
+        text = open(os.path.join(src, "SKILL.md"), encoding="utf-8").read()
+        with open(os.path.join(dest, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"cltodo 스킬: 놓았어요 → {dest}")
+        return
+
     d = load(a.settings)
+    if a.cmd in ("allow", "disallow"):
+        # todo.py 실행만 허용. 훅이 Claude에게 알려 주는 명령 모양과 똑같이 맞춘다
+        todo = os.path.abspath(os.path.expanduser(a.todo))
+        if os.name == "nt":
+            shown, py = todo.replace("\\", "/"), "python"
+        else:
+            shown, py = todo.replace(os.path.expanduser("~"), "$HOME", 1), "python3"
+        rules = [f'Bash({py} "{shown}":*)', f'Bash({py} "{todo}":*)']
+        perms = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
+        allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
+        kept = [r for r in allow if not (isinstance(r, str) and "todo.py" in r and "ClTodo" in r.replace("cltodo", "ClTodo"))]
+        new = kept + (list(dict.fromkeys(rules)) if a.cmd == "allow" else [])
+        if new == allow:
+            print("권한 규칙: 바뀐 것 없음")
+            return
+        if new:
+            perms["allow"] = new
+        else:
+            perms.pop("allow", None)
+        if perms:
+            d["permissions"] = perms
+        else:
+            d.pop("permissions", None)
+        save(a.settings, d)
+        print("권한 규칙: " + ("todo.py 실행을 허용했어요" if a.cmd == "allow" else "지웠어요"))
+        for r in (rules if a.cmd == "allow" else []):
+            print("  " + r)
+        return
     hooks = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
     found = [h.get("command", "") for ev, _ in EVENTS for g in hooks.get(ev, []) for h in g.get("hooks", [])
              if MARK in h.get("command", "")]

@@ -7,7 +7,7 @@
 #   자동 실행 시작프로그램 폴더의 「클투두」 바로 가기
 #   Claude    %USERPROFILE%\.claude\settings.json 의 hooks (백업 남김)
 # 다시 실행하면 프로그램만 새것으로 바꾼다. 데이터·설정은 그대로.
-param([switch]$NoClaude, [switch]$NoLaunch)
+param([switch]$NoClaude, [switch]$NoLaunch, [switch]$Yes, [switch]$No)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $support = Join-Path $env:APPDATA "ClTodo"
@@ -42,6 +42,8 @@ Copy-Item (Join-Path $root "windows\cltodo.pyw") $bin -Force
 foreach ($f in @("todo.py", "claude_hook.py", "claude_setup.py")) {
     Copy-Item (Join-Path $root "scripts\$f") $bin -Force
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $bin "skill") | Out-Null
+Copy-Item (Join-Path $root "skill\SKILL.md") (Join-Path $bin "skill") -Force
 
 # 3) 로그인 때 자동 실행 (시작프로그램 바로 가기)
 $startup = [Environment]::GetFolderPath("Startup")
@@ -57,6 +59,25 @@ $s.Save()
 # 4) Claude 연결
 if (-not $NoClaude) {
     & $py (Join-Path $bin "claude_setup.py") install --hook (Join-Path $bin "claude_hook.py")
+    & $py (Join-Path $bin "claude_setup.py") skill install --skill (Join-Path $bin "skill")
+    # 처음 설정: 한 번만 묻는다
+    $state = (& $py (Join-Path $bin "todo.py") setup status)
+    if ("$state".Trim() -eq "pending") {
+        $ans = if ($Yes) { "y" } elseif ($No) { "n" } else {
+            Write-Host ""
+            Write-Host "처음 설정을 할까요?"
+            Write-Host "  1) Claude가 todo.py 를 실행할 때 매번 허락을 묻지 않게 허용 규칙 추가"
+            Write-Host "  2) 다음 Claude 대화에서, 이미 적어 둔 할일(TODO.md, 메모의 체크박스)을 찾아 목록으로 보여 주고 고른 것만 가져오기"
+            Write-Host "  3) 할일에 프로젝트 이름 붙이기"
+            Read-Host "한 번에 진행할까요? [Y/n]"
+        }
+        if ($ans -eq "" -or $ans -match "^(y|Y|예)") {
+            & $py (Join-Path $bin "claude_setup.py") allow --todo (Join-Path $bin "todo.py")
+            & $py (Join-Path $bin "todo.py") setup consented
+        } else {
+            & $py (Join-Path $bin "todo.py") setup declined
+        }
+    }
 }
 
 # 5) 켜기 (데이터 파일이 없으면 위젯이 빈 파일을 만든다)

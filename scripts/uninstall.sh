@@ -6,7 +6,11 @@ SUPPORT="$HOME/Library/Application Support/ClTodo"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
 pkill -x ClTodo 2>/dev/null
 rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
-[[ -f "$SUPPORT/bin/claude_setup.py" ]] && python3 "$SUPPORT/bin/claude_setup.py" uninstall
+if [[ -f "$SUPPORT/bin/claude_setup.py" ]]; then
+  python3 "$SUPPORT/bin/claude_setup.py" uninstall
+  python3 "$SUPPORT/bin/claude_setup.py" disallow
+  python3 "$SUPPORT/bin/claude_setup.py" skill uninstall
+fi
 rm -rf "$HOME/Applications/클투두.app" "$SUPPORT/bin" "$SUPPORT/claude" "$SUPPORT/instance.lock"
 if [[ "${1:-}" == "--all" ]]; then
   rm -rf "$SUPPORT"; defaults delete "$LABEL" 2>/dev/null

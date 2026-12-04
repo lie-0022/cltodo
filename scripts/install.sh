@@ -3,6 +3,12 @@
 #   scripts/install.sh               앱 설치 + 로그인 자동 실행 + Claude 연결 + 켜기
 #   scripts/install.sh --no-claude   Claude 연결은 빼고
 #   scripts/install.sh --no-launch   파일만 놓고 켜지는 않음(시험용)
+#   scripts/install.sh --yes         처음 설정 물음에 「예」(묻지 않음) / --no 는 「아니오」
+#
+# 설치 끝에 한 번 묻는다(터미널일 때만): 처음 설정을 할지.
+#   예 → ① todo.py 실행 허용 규칙 추가 ② 다음 Claude 대화에서 이미 적어 둔 할일을 찾아 목록으로 보여 주고
+#        고른 것만 가져오기 ③ 할일에 프로젝트 이름 붙이기
+#   아니오 → 아무것도 안 함(나중에 Claude에게 「클투두 설정」이라고 하면 됨)
 #
 # 놓는 곳
 #   앱         ~/Applications/클투두.app
@@ -14,11 +20,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-CLAUDE=1; LAUNCH=1
+CLAUDE=1; LAUNCH=1; ANSWER=""
 for a in "$@"; do
   case "$a" in
     --no-claude) CLAUDE=0 ;;
     --no-launch) LAUNCH=0 ;;
+    --yes) ANSWER=y ;;
+    --no) ANSWER=n ;;
     *) echo "모르는 옵션: $a"; exit 2 ;;
   esac
 done
@@ -55,6 +63,7 @@ codesign -s - --force "$APP" >/dev/null 2>&1 || true
 
 # 3) 명령·훅
 for f in todo.py claude_hook.py claude_setup.py; do cp "$ROOT/scripts/$f" "$SUPPORT/bin/$f"; done
+mkdir -p "$SUPPORT/bin/skill"; cp "$ROOT/skill/SKILL.md" "$SUPPORT/bin/skill/SKILL.md"
 chmod +x "$SUPPORT/bin/"*.py
 
 # 4) 데이터: 없을 때만 빈 파일(분류 3개). 있는 데이터·config.json은 그대로
@@ -85,6 +94,28 @@ PL
 # 6) Claude 연결
 if [[ $CLAUDE -eq 1 ]]; then
   python3 "$SUPPORT/bin/claude_setup.py" install --hook "$SUPPORT/bin/claude_hook.py"
+  python3 "$SUPPORT/bin/claude_setup.py" skill install --skill "$SUPPORT/bin/skill"
+  # 처음 설정: 한 번만 묻는다(이미 답했으면 안 묻는다)
+  STATE="$(python3 "$SUPPORT/bin/todo.py" setup status)"
+  if [[ "$STATE" == "pending" ]]; then
+    if [[ -z "$ANSWER" && -t 0 ]]; then
+      echo
+      echo "처음 설정을 할까요?"
+      echo "  ① Claude가 todo.py 를 실행할 때 매번 허락을 묻지 않게 허용 규칙 추가"
+      echo "  ② 다음 Claude 대화에서, 이미 적어 둔 할일(TODO.md·메모의 체크박스)을 찾아 목록으로 보여 주고 고른 것만 가져오기"
+      echo "  ③ 할일에 프로젝트 이름 붙이기"
+      read "ANSWER?한 번에 진행할까요? [Y/n] "
+      ANSWER="${ANSWER:-y}"
+    fi
+    case "$ANSWER" in
+      y|Y|yes|예|ㅇ)
+        python3 "$SUPPORT/bin/claude_setup.py" allow --todo "$SUPPORT/bin/todo.py"
+        python3 "$SUPPORT/bin/todo.py" setup consented ;;
+      n|N|no|아니오|ㄴ)
+        python3 "$SUPPORT/bin/todo.py" setup declined ;;
+      *) : ;;   # 터미널이 아니면 그대로 둔다 → Claude가 대화에서 한 번 묻는다
+    esac
+  fi
 fi
 
 # 7) 켜기

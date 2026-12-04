@@ -7,7 +7,7 @@ Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "클투두.lnk") -ErrorAction SilentlyContinue
 $setup = Join-Path $bin "claude_setup.py"
-if (Test-Path $setup) { python $setup uninstall }
+if (Test-Path $setup) { python $setup uninstall; python $setup disallow; python $setup skill uninstall }
 if ($All) {
     Remove-Item $support -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "지웠어요(데이터 포함)"

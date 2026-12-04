@@ -134,8 +134,9 @@ struct TodoItem: Codable, Identifiable, Equatable {
     var memo: String
     var created: String
     var done_at: String?
+    var project: String?    // 어느 프로젝트(폴더) 일인지 — Claude가 붙인다. 없어도 됨
 
-    enum CodingKeys: String, CodingKey { case id, cat, title, due, status, memo, created, done_at }
+    enum CodingKeys: String, CodingKey { case id, cat, title, due, status, memo, created, done_at, project }
 
     init(cat: String) {
         id = TodoItem.newID()
@@ -160,6 +161,8 @@ struct TodoItem: Codable, Identifiable, Equatable {
         memo = (try? c.decode(String.self, forKey: .memo)) ?? ""
         created = (try? c.decode(String.self, forKey: .created)) ?? ""
         done_at = (try? c.decodeIfPresent(String.self, forKey: .done_at)) ?? nil
+        let p = (try? c.decodeIfPresent(String.self, forKey: .project)) ?? nil
+        project = (p ?? "").isEmpty ? nil : p
     }
 
     func encode(to encoder: Encoder) throws {
@@ -172,6 +175,7 @@ struct TodoItem: Codable, Identifiable, Equatable {
         try c.encode(memo, forKey: .memo)
         try c.encode(created, forKey: .created)
         try c.encode(done_at, forKey: .done_at)
+        try c.encodeIfPresent(project, forKey: .project)   // 위젯이 고쳐 써도 프로젝트 표시가 지워지지 않게
     }
 
     var st: Status { Status(raw: status) }
@@ -543,9 +547,10 @@ struct ItemRow: View {
                     Spacer(minLength: 4 * s)
                     DueBadge(due: item.due, today: store.today, done: item.isDone)
                 }
-                if showCat || showChip || !item.memo.isEmpty {
+                if showCat || showChip || !item.memo.isEmpty || item.project != nil {
                     HStack(alignment: .firstTextBaseline, spacing: 5 * s) {
                         if showCat { CatTag(text: item.cat) }
+                        if let p = item.project { CatTag(text: "@" + p) }
                         if showChip { StatusChip(status: item.st) }
                         if !item.memo.isEmpty {
                             Text(item.memo)
