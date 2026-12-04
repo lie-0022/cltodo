@@ -127,7 +127,7 @@ python3 "$T" path                      # 데이터 파일 위치
 ```bash
 scripts/build.sh --run                                  # 맥 앱 빌드하고 다시 켜기 (Sources/main.swift 한 파일)
 build/클투두.app/Contents/MacOS/ClTodo --snapshot 화면.png [--compact|--mini|--pet --phase 0.6] [--dark]
-python3 trailer/make.py                                 # 트레일러(mp4) 다시 만들기: 앱 스냅샷 + 예시 데이터, Pillow·ffmpeg 필요
+python3 trailer/make.py                                 # 예시 화면으로 소개 영상(mp4) 만들기: 앱 스냅샷 + 꾸민 데이터, Pillow·ffmpeg 필요
 CLTODO_DATA=사본.json build/클투두.app/Contents/MacOS/ClTodo --selftest-merge   # 동시 수정 시험
 CLTODO_DATA=사본.json python3 windows/cltodo.pyw --selftest                    # Tk 위젯 시험(맥에서도 돈다)
 python3 scripts/claude_setup.py status|install|uninstall                       # Claude 훅만 넣고 빼기
