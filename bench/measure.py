@@ -26,8 +26,9 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RESULTS = os.path.join(ROOT, "bench", "results.json")
-REPORT = os.path.join(ROOT, "bench", "RESULTS.md")
+_TAG = os.environ.get("CLTODO_BENCH_TAG", "")      # 다른 기기에서 잰 결과를 따로 둘 때(예: _windows)
+RESULTS = os.path.join(ROOT, "bench", f"results{_TAG}.json")
+REPORT = os.path.join(ROOT, "bench", f"RESULTS{_TAG}.md")
 TODAY = dt.date.today()
 
 
@@ -123,7 +124,7 @@ def only_changed(before, after, allowed):
 
 
 # ---- 돌리기
-def run(prompt, model, items, onboard="done", off=False, files=None, tools=("Bash(python3:*)",)):
+def run(prompt, model, items, onboard="done", off=False, files=None, tools=("Bash(python3:*)", "Bash(python:*)")):
     home = tempfile.mkdtemp(prefix="cltodo-bench-home-")
     proj = os.path.join(tempfile.mkdtemp(prefix="cltodo-bench-"), "myapp")
     os.makedirs(proj)
@@ -141,9 +142,9 @@ def run(prompt, model, items, onboard="done", off=False, files=None, tools=("Bas
     env.pop("CLTODO_DATA", None)
     if off:
         env["CLTODO_OFF"] = "1"
-    cmd = ["claude", "-p", prompt, "--model", model, "--output-format", "json", "--no-session-persistence",
+    cmd = [os.environ.get("CLTODO_CLAUDE", "claude"), "-p", prompt, "--model", model, "--output-format", "json", "--no-session-persistence",
            "--strict-mcp-config"] + (["--allowedTools", *tools] if tools else [])
-    r = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=600)
+    r = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True, encoding="utf-8", timeout=600)
     try:
         out = json.loads(r.stdout)
     except ValueError:
@@ -199,7 +200,7 @@ def bench_actions(model):
 
 def bench_setup(model):
     res, before, after, cfg = run(SETUP_PROMPT, model, [], onboard="consented", files=SETUP_FILES,
-                                  tools=("Bash(python3:*)", "Read", "Glob", "Grep", "Skill"))
+                                  tools=("Bash(python3:*)", "Bash(python:*)", "Read", "Glob", "Grep", "Skill"))
     titles = " | ".join(x["title"] for x in after.values())
     got = [k for k in SETUP_EXPECT if k in titles]
     wrong = [x["title"] for x in after.values() if any(k in x["title"] for k in ("저장소 만들기", "도메인 구입"))]

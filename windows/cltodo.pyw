@@ -218,6 +218,7 @@ class App:
             self.ui["pre_pet_w"] = self.ui.get("pre_pet_w") or r.winfo_width()
             r.geometry(f"{side}x{side}+{px}+{py}")
 
+        self.round_corners()
         self.outer = tk.Frame(r, bg=self.c["bg"])
         self.outer.pack(fill="both", expand=True, padx=1, pady=1)
         self.header = tk.Frame(self.outer, bg=self.c["bg"])
@@ -245,6 +246,19 @@ class App:
         self.render()
         r.after(1000, self.tick)
         r.protocol("WM_DELETE_WINDOW", self.quit)
+
+    def round_corners(self, on=True):
+        """윈도우 11: 틀 없는 창의 모서리를 둥글게 + 그림자(DWM). 윈도우 10 이하는 그냥 네모로 둔다."""
+        if not WIN:
+            return
+        try:
+            import ctypes
+            self.root.update_idletasks()
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            pref = ctypes.c_int(2 if on else 1)      # DWMWCP_ROUND / DWMWCP_DONOTROUND
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        except Exception:
+            pass
 
     # ---- 작은 도우미
     @property
@@ -344,6 +358,7 @@ class App:
                 self.pet.bind("<ButtonRelease-1>", self._pet_up)
             self.pet.configure(bg=bg)
             r.configure(bg=bg)
+            self.round_corners(False)
             if WIN:
                 try:
                     r.attributes("-transparentcolor", self.KEY)
@@ -364,6 +379,7 @@ class App:
                 except tk.TclError:
                     pass
             r.configure(bg=self.c["line"])
+            self.round_corners(True)
             if not self.outer.winfo_ismapped():
                 self.outer.pack(fill="both", expand=True, padx=1, pady=1)
 
