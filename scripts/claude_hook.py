@@ -22,6 +22,8 @@ from pathlib import Path
 
 def support_dir():
     """설정·데이터 기본 폴더: 맥 ~/Library/Application Support/ClTodo · 윈도우 %APPDATA%\\ClTodo · 그 밖 ~/.config/cltodo"""
+    if os.environ.get("CLTODO_HOME"):      # 시험·측정용: 설정·데이터 폴더를 통째로 다른 곳으로
+        return os.path.expanduser(os.environ["CLTODO_HOME"])
     home = os.path.expanduser("~")
     if sys.platform == "darwin":
         return os.path.join(home, "Library", "Application Support", "ClTodo")
@@ -263,6 +265,8 @@ def nudge(sid, prompt, d):
 
 
 def main():
+    if os.environ.get("CLTODO_OFF"):       # 측정용: 훅을 잠깐 끈다(있을 때·없을 때 비교)
+        return
     mode = sys.argv[1] if len(sys.argv) > 1 else "session"
     try:
         payload = json.load(sys.stdin)
