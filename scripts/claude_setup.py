@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""클투두 ↔ Claude Code 연결을 켜고 끈다 (~/.claude/settings.json 의 hooks).
+
+  claude_setup.py install [--hook 경로] [--settings 경로]   훅 2개 등록(이미 있으면 경로만 맞춤)
+  claude_setup.py uninstall [--settings 경로]               클투두 훅만 지움(다른 훅은 그대로)
+  claude_setup.py status [--settings 경로]
+
+고치기 전에 settings.json 옆에 백업(settings.json.bak-클투두-날짜시각)을 남긴다.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+
+MARK = "claude_hook.py"
+EVENTS = (("SessionStart", "session"), ("UserPromptSubmit", "prompt"))
+
+
+def load(path):
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        d = json.load(f)   # 깨져 있으면 여기서 멈춘다(덮어쓰지 않음)
+    if not isinstance(d, dict):
+        sys.exit(f"settings.json 형식이 이상해요: {path}")
+    return d
+
+
+def save(path, d):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        shutil.copy2(path, f"{path}.bak-클투두-{dt.datetime.now():%Y%m%d-%H%M%S}")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def strip(hooks):
+    """클투두 훅만 걷어 낸다. 걷어 낸 개수를 돌려준다."""
+    n = 0
+    for ev, _ in EVENTS:
+        groups = hooks.get(ev)
+        if not isinstance(groups, list):
+            continue
+        kept = []
+        for g in groups:
+            hs = [h for h in g.get("hooks", []) if MARK not in h.get("command", "")]
+            n += len(g.get("hooks", [])) - len(hs)
+            if hs:
+                kept.append({**g, "hooks": hs})
+        if kept:
+            hooks[ev] = kept
+        else:
+            hooks.pop(ev, None)
+    return n
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["install", "uninstall", "status"])
+    ap.add_argument("--hook", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "claude_hook.py"))
+    ap.add_argument("--settings", default=os.path.expanduser("~/.claude/settings.json"))
+    a = ap.parse_args()
+
+    d = load(a.settings)
+    hooks = d.get("hooks") if isinstance(d.get("hooks"), dict) else {}
+    found = [h.get("command", "") for ev, _ in EVENTS for g in hooks.get(ev, []) for h in g.get("hooks", [])
+             if MARK in h.get("command", "")]
+
+    if a.cmd == "status":
+        print("Claude 연결: " + ("켜짐" if len(found) == len(EVENTS) else "꺼짐" if not found else "일부만 등록됨"))
+        for c in found:
+            print("  " + c)
+        return
+
+    before = json.dumps(d, sort_keys=True)
+    strip(hooks)
+    if a.cmd == "install":
+        hook = os.path.abspath(os.path.expanduser(a.hook))
+        if not os.path.exists(hook):
+            sys.exit(f"훅 스크립트가 없어요: {hook}")
+        if os.name == "nt":   # 윈도우: python, 경로는 / 로(훅이 Git Bash·cmd 어느 쪽에서 돌아도 되게)
+            py, shown = "python", hook.replace("\\", "/")
+        else:
+            py, shown = "python3", hook.replace(os.path.expanduser("~"), "$HOME", 1)
+        for ev, mode in EVENTS:
+            hooks.setdefault(ev, []).append(
+                {"hooks": [{"type": "command", "command": f'{py} -I "{shown}" {mode}', "timeout": 5}]})
+    if hooks:
+        d["hooks"] = hooks
+    else:
+        d.pop("hooks", None)
+    if json.dumps(d, sort_keys=True) == before:
+        print("Claude 연결: 바뀐 것 없음")
+        return
+    save(a.settings, d)
+    print("Claude 연결: " + ("켰어요 — 새 대화부터 할일이 들어가요" if a.cmd == "install" else "껐어요"))
+
+
+if __name__ == "__main__":
+    main()

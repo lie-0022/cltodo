@@ -1,0 +1,6 @@
+data/
+build/
+dist/
+CLAUDE.local.md
+.DS_Store
+__pycache__/

@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""클투두 데이터(todos.json)를 고치는 명령. Claude 세션과 터미널에서 쓴다.
+
+위젯은 1초마다 파일을 다시 읽으므로, 여기서 고치면 바로 화면에 보인다.
+
+  todo.py list [--all] [--cat 분류]          지금 할 일(--all: 끝낸 것도)
+  todo.py add <분류> <제목> [--due 12/7] [--status 하는중] [--memo "세부"]
+  todo.py done <id|제목 일부>                 끝냄
+  todo.py undo <id|제목 일부>                 끝낸 것 되돌리기
+  todo.py set <id|제목 일부> key=값 ...       key: title cat due status memo
+  todo.py rm <id|제목 일부>                   지우기
+  todo.py cats                                분류 목록
+  todo.py cats add <이름> / cats rm <이름>     분류 추가 / 지우기(안 끝난 일이 없을 때만)
+
+마감: 12/7, 2026-12-07, 오늘, 내일, 모레, 없음
+상태: 할일(todo) · 하는중(doing) · 기다림/답기다림(waiting) · 끝(done)
+분류는 앞부분만 써도 된다(예: 회 → 회사).
+"""
+import argparse
+import contextlib
+import datetime as dt
+import json
+import os
+import re
+import sys
+import tempfile
+import unicodedata
+import time
+import uuid
+
+try:
+    import fcntl          # 맥·리눅스
+except ImportError:       # 윈도우
+    fcntl = None
+    import msvcrt
+
+for _s in (sys.stdout, sys.stderr):   # 윈도우 콘솔에서도 한글이 깨지지 않게
+    try:
+        _s.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+
+def support_dir():
+    """설정·데이터 기본 폴더: 맥 ~/Library/Application Support/ClTodo · 윈도우 %APPDATA%\\ClTodo · 그 밖 ~/.config/cltodo"""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        return os.path.join(home, "Library", "Application Support", "ClTodo")
+    if os.name == "nt":
+        return os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"), "ClTodo")
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "cltodo")
+
+
+SUPPORT = support_dir()
+
+
+def data_path():
+    """① 환경변수 CLTODO_DATA ② config.json 의 "data" ③ 기본 위치. 위젯·훅도 같은 순서."""
+    env = os.environ.get("CLTODO_DATA")
+    if env:
+        return os.path.expanduser(env)
+    try:
+        with open(os.path.join(SUPPORT, "config.json"), encoding="utf-8") as f:
+            p = json.load(f).get("data")
+        if p:
+            return os.path.expanduser(p)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return os.path.join(SUPPORT, "todos.json")
+
+
+DATA = data_path()
+DEFAULT_CATS = ["일", "개인", "기타"]
+STATUS = {
+    "todo": "todo", "할일": "todo", "할 일": "todo",
+    "doing": "doing", "하는중": "doing", "하는 중": "doing", "진행": "doing",
+    "waiting": "waiting", "기다림": "waiting", "답기다림": "waiting", "답 기다림": "waiting", "대기": "waiting",
+    "done": "done", "끝": "done", "완료": "done",
+}
+LABEL = {"todo": "할 일", "doing": "하는 중", "waiting": "답 기다림", "done": "끝"}
+WD = "월화수목금토일"
+
+
+def now_iso():
+    return dt.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def today():
+    return dt.date.today()
+
+
+def pretty(d):
+    return f"{d.month}/{d.day}({WD[d.weekday()]})"
+
+
+def parse_due(s):
+    s = (s or "").strip()
+    if s in ("", "없음", "none", "null", "-"):
+        return None
+    t = today()
+    if s == "오늘":
+        return t.isoformat()
+    if s == "내일":
+        return (t + dt.timedelta(days=1)).isoformat()
+    if s == "모레":
+        return (t + dt.timedelta(days=2)).isoformat()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
+    if m:
+        return dt.date(int(m[1]), int(m[2]), int(m[3])).isoformat()
+    m = re.fullmatch(r"(\d{1,2})[/.](\d{1,2})(?:\s*\(.\))?", s)
+    if m:
+        d = dt.date(t.year, int(m[1]), int(m[2]))
+        if d < t - dt.timedelta(days=60):   # 12월에 「1/4」라고 쓰면 내년
+            d = dt.date(t.year + 1, int(m[1]), int(m[2]))
+        return d.isoformat()
+    sys.exit(f"마감 형식을 모르겠어요: {s}  (예: 12/7, 2026-12-07, 오늘, 내일, 없음)")
+
+
+def parse_status(s):
+    key = (s or "").strip()
+    if key in STATUS:
+        return STATUS[key]
+    sys.exit(f"상태를 모르겠어요: {s}  (할일, 하는중, 기다림, 끝)")
+
+
+def due_text(due):
+    if not due:
+        return ""
+    d = dt.date.fromisoformat(due)
+    t = today()
+    if d < t:
+        return f"{pretty(d)} 밀림"
+    if d == t:
+        return "오늘"
+    if d == t + dt.timedelta(days=1):
+        return "내일"
+    return pretty(d)
+
+
+def load():
+    if not os.path.exists(DATA):
+        return {"categories": DEFAULT_CATS[:], "items": []}
+    with open(DATA, encoding="utf-8") as f:
+        d = json.load(f)
+    d.setdefault("categories", DEFAULT_CATS[:])
+    d.setdefault("items", [])
+    return d
+
+
+def save(d):
+    folder = os.path.dirname(DATA)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".todos-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, DATA)   # 한 번에 바꿔치기 → 위젯이 반쯤 쓴 파일을 읽을 일이 없다
+
+
+@contextlib.contextmanager
+def locked():
+    """위젯과 같은 잠금 파일(데이터 옆 .todos.lock). 잠근 동안 「다시 읽기 → 한 항목 고치기 → 원자적 쓰기」를 해서
+    위젯이 같은 때 다른 항목을 고쳐도 서로 지우지 않는다."""
+    folder = os.path.dirname(DATA)
+    os.makedirs(folder, exist_ok=True)
+    fd = os.open(os.path.join(folder, ".todos.lock"), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        if fcntl:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:   # 윈도우: 첫 바이트를 잠근다. 다른 쪽이 잡고 있으면 풀릴 때까지(최대 약 10초) 기다린다
+            for _ in range(100):
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                sys.exit("데이터 파일이 잠겨 있어요. 잠시 뒤 다시 해 주세요.")
+        yield
+    finally:
+        try:
+            if fcntl:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        os.close(fd)
+
+
+def match_cat(d, name):
+    cats = d["categories"]
+    if name in cats:
+        return name
+    hits = [c for c in cats if c.lower().startswith(name.lower())] or [c for c in cats if name.lower() in c.lower()]
+    if len(hits) == 1:
+        return hits[0]
+    sys.exit(f"분류를 모르겠어요: {name}  (있는 분류: {', '.join(cats)})")
+
+
+def find(d, key):
+    items = d["items"]
+    for i in items:
+        if i.get("id") == key:
+            return i
+    hits = [i for i in items if key in i.get("title", "")]
+    open_hits = [i for i in hits if i.get("status") != "done"]
+    if len(hits) == 1:
+        return hits[0]
+    if len(open_hits) == 1:
+        return open_hits[0]
+    if not hits:
+        sys.exit(f"못 찾았어요: {key}")
+    sys.exit("여러 개가 맞아요. id로 골라 주세요:\n" + "\n".join(f"  {i['id']}  {i.get('title', '')}" for i in hits))
+
+
+def sort_key(i):
+    return (i.get("due") or "9999-12-31", i.get("created") or "")
+
+
+def fmt(i, show_cat=False):
+    head = f"  [{i['id']}] "
+    if show_cat:
+        head += f"<{i.get('cat', '')}> "
+    meta = [x for x in (due_text(i.get("due")), LABEL.get(i.get("status", "todo"), i.get("status", ""))) if x]
+    line = head + i.get("title", "") + "  — " + " · ".join(meta)
+    memo = (i.get("memo") or "").strip()
+    if memo:
+        line += "\n        " + memo.replace("\n", "\n        ")
+    return line
+
+
+def cmd_list(d, show_all=False, only_cat=None):
+    t = today().isoformat()
+    open_items = [i for i in d["items"] if i.get("status") != "done"]
+    out = [f"할일 {pretty(today())} · 전체 {len(open_items)}개"]
+    if not only_cat:
+        urgent = sorted([i for i in open_items if i.get("due") and i["due"] <= t], key=sort_key)
+        out.append(f"■ 오늘·밀린 것 ({len(urgent)})")
+        out += [fmt(i, show_cat=True) for i in urgent]
+    cats = d["categories"] + sorted({i.get("cat", "") for i in d["items"]} - set(d["categories"]))
+    for c in cats:
+        if only_cat and c != only_cat:
+            continue
+        its = sorted([i for i in open_items if i.get("cat") == c], key=sort_key)
+        out.append(f"■ {c} ({len(its)})")
+        out += [fmt(i) for i in its]
+    if show_all:
+        done = sorted([i for i in d["items"] if i.get("status") == "done"], key=lambda i: i.get("done_at") or "", reverse=True)
+        out.append(f"■ 끝낸 것 ({len(done)})")
+        out += [fmt(i, show_cat=True) for i in done]
+    print("\n".join(out))
+
+
+def set_status(item, st):
+    item["status"] = st
+    item["done_at"] = now_iso() if st == "done" else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description="클투두 데이터 고치기", formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd")
+
+    p = sub.add_parser("list", help="목록")
+    p.add_argument("--all", action="store_true", help="끝낸 것도")
+    p.add_argument("--cat", help="한 분류만")
+
+    p = sub.add_parser("add", help="추가")
+    p.add_argument("cat")
+    p.add_argument("title")
+    p.add_argument("--due")
+    p.add_argument("--status", default="todo")
+    p.add_argument("--memo", default="")
+
+    for name in ("done", "undo", "rm"):
+        p = sub.add_parser(name)
+        p.add_argument("key")
+
+    p = sub.add_parser("set", help="고치기")
+    p.add_argument("key")
+    p.add_argument("pairs", nargs="+", help="key=값 (title cat due status memo)")
+
+    p = sub.add_parser("cats", help="분류 목록 · cats add 이름 · cats rm 이름")
+    p.add_argument("action", nargs="?", choices=["add", "rm"])
+    p.add_argument("name", nargs="?")
+
+    sub.add_parser("path", help="데이터 파일 위치")
+
+    # 맥에서 넘어온 한글이 자모 분리형(NFD)이면 「기다림」 같은 말을 못 알아본다 → 합친 형태(NFC)로
+    a = ap.parse_args([unicodedata.normalize("NFC", x) for x in sys.argv[1:]])
+
+    if a.cmd == "path":
+        print(DATA)
+        return
+
+    if a.cmd in (None, "list"):
+        d = load()
+        only = match_cat(d, a.cat) if getattr(a, "cat", None) else None
+        cmd_list(d, getattr(a, "all", False), only)
+        return
+
+    if a.cmd == "cats" and not a.action:
+        print("\n".join(load()["categories"]))
+        return
+    if a.cmd == "cats":
+        if not a.name:
+            sys.exit("분류 이름을 써 주세요: cats add 이름 / cats rm 이름")
+        with locked():
+            d = load()
+            if a.action == "add":
+                if a.name in d["categories"]:
+                    sys.exit(f"이미 있는 분류예요: {a.name}")
+                # 「기타」는 늘 맨 끝에 둔다
+                at = d["categories"].index("기타") if "기타" in d["categories"] else len(d["categories"])
+                d["categories"].insert(at, a.name)
+            else:
+                name = match_cat(d, a.name)
+                left = [i for i in d["items"] if i.get("cat") == name and i.get("status") != "done"]
+                if left:
+                    sys.exit(f"안 끝난 일이 {len(left)}개 있어 못 지워요: {name}")
+                d["categories"].remove(name)
+            save(d)
+        print("\n".join(d["categories"]))
+        return
+
+    # 고치는 명령: 잠그고 최신 파일을 다시 읽은 뒤 한 항목만 고쳐서 쓴다
+    with locked():
+        d = load()
+        if a.cmd == "add":
+            st = parse_status(a.status)
+            item = {
+                "id": uuid.uuid4().hex[:6],
+                "cat": match_cat(d, a.cat),
+                "title": a.title.strip(),
+                "due": parse_due(a.due) if a.due else None,
+                "status": st,
+                "memo": a.memo.replace("\\n", "\n").strip(),
+                "created": now_iso(),
+                "done_at": now_iso() if st == "done" else None,
+            }
+            d["items"].append(item)
+            save(d)
+            print("추가:\n" + fmt(item, show_cat=True))
+            return
+
+        item = find(d, a.key)
+        if a.cmd == "done":
+            set_status(item, "done")
+            save(d)
+            print("끝냄:\n" + fmt(item, show_cat=True))
+        elif a.cmd == "undo":
+            set_status(item, "todo")
+            save(d)
+            print("되돌림:\n" + fmt(item, show_cat=True))
+        elif a.cmd == "rm":
+            d["items"] = [i for i in d["items"] if i is not item]
+            save(d)
+            print(f"지움: [{item['id']}] {item.get('title', '')}")
+        elif a.cmd == "set":
+            for pair in a.pairs:
+                if "=" not in pair:
+                    sys.exit(f"key=값 형식이 아니에요: {pair}")
+                k, v = pair.split("=", 1)
+                k = k.strip()
+                if k == "due":
+                    item["due"] = parse_due(v)
+                elif k == "status":
+                    set_status(item, parse_status(v))
+                elif k == "cat":
+                    item["cat"] = match_cat(d, v)
+                elif k in ("title", "memo"):
+                    item[k] = v.replace("\\n", "\n").strip()
+                else:
+                    sys.exit(f"고칠 수 없는 칸: {k}  (title cat due status memo)")
+            save(d)
+            print("고침:\n" + fmt(item, show_cat=True))
+
+
+if __name__ == "__main__":
+    main()
