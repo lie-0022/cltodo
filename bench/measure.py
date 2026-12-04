@@ -248,6 +248,15 @@ def report(all_res):
             L.append(f"| {m} | {'✓' if r['ok'] else '✗'} | {r['found']}/{r['expected']} | {r['in_total']:,} | {r['out']:,} | "
                      f"${r['usd']:.4f} | {r['ms'] / 1000:.0f}초 |")
         L.append("")
+    pl = all_res.get("plan")
+    if pl:
+        L += ["## 4. 요금제 한도로 보면", "", pl["note"], "",
+              f"- 요금제 {pl['plan']} · 측정 전 주간 {pl['before']['all']}% → 측정 후 {pl['after']['all']}%",
+              "- 하루 치 예시(새 대화 3번 + 할일 10건 반영, Sonnet 기준 약 $0.15~0.2)는 이 측정 전체의 10분의 1도 안 된다", ""]
+    L += ["## 읽는 법", "",
+          "- 「입력」이 큰 것은 클투두 때문이 아니다. Claude Code는 대화마다 시스템 프롬프트·도구 설명을 읽고(이 컴퓨터에서 약 45,000토큰), "
+          "도구를 한 번 쓸 때마다 그것을 캐시에서 다시 읽는다(값은 10분의 1). 클투두 몫은 「기준 대비」 칸이다",
+          "- 새 대화로 한 마디씩 잰 값이라 실제보다 비싸게 나온다. 이어지는 대화에서는 캐시가 이미 있어 더 싸다", ""]
     with open(REPORT, "w", encoding="utf-8") as f:
         f.write("\n".join(L) + "\n")
     print("\n".join(L))

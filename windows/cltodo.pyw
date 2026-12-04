@@ -637,8 +637,15 @@ class App:
         m.add_command(label="마감 내일", command=lambda: self.act(it, due=(t + dt.timedelta(days=1)).isoformat()))
         m.add_command(label="마감 없음", command=lambda: self.act(it, due=None))
         m.add_separator()
+        m.add_command(label="제목 복사", command=lambda: self.copy(it.get("title", "")))
+        if it.get("memo"):
+            m.add_command(label="제목·메모 복사", command=lambda: self.copy(it.get("title", "") + "\n" + it["memo"]))
         m.add_command(label="삭제", command=lambda: (self.store.delete(it["id"]), self.render()))
         m.tk_popup(e.x_root, e.y_root)
+
+    def copy(self, text):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
 
     def act(self, it, **kw):
         self.store.set_fields(it["id"], **kw)

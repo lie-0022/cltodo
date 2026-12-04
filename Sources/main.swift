@@ -585,8 +585,19 @@ struct ItemRow: View {
             Divider()
             Button(item.isDone ? "안 끝난 걸로" : "끝냄") { store.setDone(item.id, !item.isDone) }
             Button("고치기") { ui.newIn = nil; ui.editingKey = ctx + "|" + item.id }
+            Button("제목 복사") { Clip.copy(item.title) }
+            if !item.memo.isEmpty {
+                Button("제목·메모 복사") { Clip.copy(item.title + "\n" + item.memo) }
+            }
             Button("삭제", role: .destructive) { store.delete(item.id) }
         }
+    }
+}
+
+enum Clip {
+    static func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 }
 
@@ -1278,8 +1289,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
             case "=", "+": self.stepScale(+1); return nil
             case "-", "_": self.stepScale(-1); return nil
             case "0": self.setScale(1.0); return nil
-            default: return e
+            default: break
             }
+            // 메뉴 막대가 없는 앱이라 ⌘C ⌘V ⌘X ⌘A ⌘Z 가 저절로 안 먹는다 → 글 쓰는 칸으로 직접 보낸다
+            let shift = e.modifierFlags.contains(.shift)
+            let action: Selector?
+            switch e.charactersIgnoringModifiers?.lowercased() {
+            case "c": action = #selector(NSText.copy(_:))
+            case "v": action = #selector(NSText.paste(_:))
+            case "x": action = #selector(NSText.cut(_:))
+            case "a": action = #selector(NSText.selectAll(_:))
+            case "z": action = Selector((shift ? "redo:" : "undo:"))
+            default: action = nil
+            }
+            if let action, NSApp.sendAction(action, to: nil, from: nil) { return nil }
+            return e
         }
 
         // 두 번째로 켜진 것(open·로그인 자동 실행이 겹칠 때)이 보내는 「보여 줘」 신호
