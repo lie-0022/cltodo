@@ -1598,6 +1598,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         if abs(panel.frame.height - h) > 0.5 { setHeightKeepingTop(h) }
     }
 
+    /// macOS는 창 가장자리를 두 번 누르면 그 변을 화면 끝까지 늘린다(시스템 기본 기능, AppKit `_snapWindowSizeInDirection`).
+    /// 크기를 줄이려고 가장자리를 잡다가 두 번 눌리면 창이 화면 아래·옆 끝까지 쭉 늘어난다
+    /// (사용자 12/7 「줄일 때 한 번씩 쭉 길어짐」). 이 기능은 끌기 조절이 아닐 때(inLiveResize 아님) 이 함수를 부르므로
+    /// 그때는 크기를 그대로 둔다. 가장자리를 끌어 조절하는 것과 앱이 setFrame으로 바꾸는 것은 이 함수와 상관없다.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        sender.inLiveResize ? frameSize : sender.frame.size
+    }
+
     func windowDidEndLiveResize(_ notification: Notification) {
         if ui.pet { applyMode(); return }           // 캐릭터는 늘 정사각형
         if fitsContent {
