@@ -53,6 +53,7 @@ enum Day {
 }
 
 // MARK: - 색 (라이트·다크에서 둘 다 잘 읽히게 진하기를 따로 둔다)
+// ※ 색·글자·여백을 바꾸면 윈도우(windows/cltodo.pyw 의 COLORS·FONTS·SPEC)와 docs/DESIGN.md 도 같이 바꾼다.
 
 enum Palette {
     static func dyn(_ light: NSColor, _ dark: NSColor) -> Color {
@@ -84,6 +85,20 @@ extension EnvironmentValues {
         set { self[UIScaleKey.self] = newValue }
     }
 }
+
+/// 모양 설정: 둥글게(기본) / 네모(개발자 도구). 네모면 띠·칩·편집 칸 모서리를 각지게, 체크를 네모 칸으로,
+/// 캐릭터를 예전 윈도우 모양(2차 곡선 모서리)으로 그린다. 윈도우 App.square 와 같은 규칙(docs/DESIGN.md 「모양 두 가지」)
+private struct BoxyKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var boxy: Bool {
+        get { self[BoxyKey.self] }
+        set { self[BoxyKey.self] = newValue }
+    }
+}
+/// 둥근 네모(네모 모양이면 모서리 0)
+func box(_ r: CGFloat, _ boxy: Bool) -> RoundedRectangle { RoundedRectangle(cornerRadius: boxy ? 0 : r) }
+/// 알약 모양(네모 모양이면 그냥 네모)
+func pill(_ boxy: Bool) -> AnyShape { boxy ? AnyShape(Rectangle()) : AnyShape(Capsule()) }
 
 /// 100% 기준 글자 크기(pt)
 enum Size {
@@ -429,6 +444,8 @@ final class UIState: ObservableObject {
         didSet { if persist { UserDefaults.standard.set(Array(collapsed), forKey: "collapsedCats") } }
     }
     @Published var scale: Double { didSet { if persist { UserDefaults.standard.set(scale, forKey: "scale") } } }
+    /// 모양: "round"(둥글게, 기본) / "square"(네모 · 개발자 도구)
+    @Published var style: String { didSet { if persist { UserDefaults.standard.set(style, forKey: "style") } } }
     @Published var doneOpen = false
     @Published var editingKey: String? = nil     // "구역|id" — 같은 항목이 두 구역에 보여도 한 곳만 편집
     @Published var newIn: String? = nil          // 새 항목을 쓰고 있는 분류
@@ -443,6 +460,7 @@ final class UIState: ObservableObject {
         collapsed = Set(persist ? (d.stringArray(forKey: "collapsedCats") ?? []) : [])
         let sv = d.double(forKey: "scale")
         scale = (persist && sv > 0) ? sv : 1.0
+        style = (persist ? d.string(forKey: "style") : nil) == "square" ? "square" : "round"
     }
 
     /// 캐릭터를 눌렀을 때: 전체 목록으로 쫙 펼친다
@@ -462,13 +480,14 @@ final class UIState: ObservableObject {
 struct StatusChip: View {
     let status: Status
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
     var body: some View {
         Text(status.label)
             .font(.system(size: Size.small * s, weight: .semibold))
             .padding(.horizontal, 6 * s)
             .padding(.vertical, 1.5 * s)
             .foregroundStyle(status.color)
-            .background(Capsule().fill(status.color.opacity(0.15)))
+            .background(pill(boxy).fill(status.color.opacity(0.15)))
             .fixedSize()
     }
 }
@@ -476,13 +495,14 @@ struct StatusChip: View {
 struct CatTag: View {
     let text: String
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
     var body: some View {
         Text(text)
             .font(.system(size: Size.small * s, weight: .medium))
             .padding(.horizontal, 6 * s)
             .padding(.vertical, 1.5 * s)
             .foregroundStyle(Color.primary.opacity(0.75))
-            .background(Capsule().fill(Color.primary.opacity(0.09)))
+            .background(pill(boxy).fill(Color.primary.opacity(0.09)))
             .fixedSize()
     }
 }
@@ -520,6 +540,7 @@ struct ItemRow: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var ui: UIState
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     var body: some View {
         // 「할 일」은 기본 상태라 칩을 숨기고, 하는 중·답 기다림만 칩으로 보인다(덜 어지럽게)
@@ -528,7 +549,8 @@ struct ItemRow: View {
             Button {
                 store.setDone(item.id, !item.isDone)
             } label: {
-                Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
+                Image(systemName: boxy ? (item.isDone ? "checkmark.square.fill" : "square")
+                                       : (item.isDone ? "checkmark.circle.fill" : "circle"))
                     .font(.system(size: Size.check * s))
                     .foregroundStyle(item.isDone ? Palette.green : Color.primary.opacity(0.45))
             }
@@ -609,6 +631,7 @@ struct EditRow: View {
     @State private var dueDate: Date
     @FocusState private var titleFocused: Bool
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     let original: TodoItem
     let isNew: Bool
@@ -701,8 +724,8 @@ struct EditRow: View {
         }
         .controlSize(controlSize)
         .padding(9 * s)
-        .background(RoundedRectangle(cornerRadius: 9 * s).fill(Color.accentColor.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 9 * s).stroke(Color.accentColor.opacity(0.4), lineWidth: 1))
+        .background(box(9 * s, boxy).fill(Color.accentColor.opacity(0.08)))
+        .overlay(box(9 * s, boxy).stroke(Color.accentColor.opacity(0.4), lineWidth: 1))
         .padding(.vertical, 3 * s)
         .onAppear {
             requestKey()   // 떠 있는 창이 키보드 입력을 받게
@@ -756,6 +779,7 @@ struct UrgentBlock: View {
     var limit: Int? = nil
     var showTitle = true
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     var body: some View {
         let items = store.urgent
@@ -798,8 +822,8 @@ struct UrgentBlock: View {
             }
         }
         .padding(6 * s)
-        .background(RoundedRectangle(cornerRadius: 10 * s).fill(Palette.red.opacity(0.07)))
-        .overlay(RoundedRectangle(cornerRadius: 10 * s).stroke(Palette.red.opacity(0.22), lineWidth: 1))
+        .background(box(10 * s, boxy).fill(Palette.red.opacity(0.07)))
+        .overlay(box(10 * s, boxy).stroke(Palette.red.opacity(0.22), lineWidth: 1))
     }
 }
 
@@ -808,6 +832,7 @@ struct CategorySection: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var ui: UIState
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     var body: some View {
         let items = store.open(in: cat)
@@ -848,7 +873,7 @@ struct CategorySection: View {
             }
             .padding(.horizontal, 7 * s)
             .padding(.vertical, 5 * s)
-            .background(RoundedRectangle(cornerRadius: 7 * s).fill(Palette.sectionFill))
+            .background(box(7 * s, boxy).fill(Palette.sectionFill))
 
             if isOpen {
                 if ui.newIn == cat {
@@ -877,6 +902,7 @@ struct DoneSection: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var ui: UIState
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     var body: some View {
         let done = store.recentDone
@@ -903,7 +929,7 @@ struct DoneSection: View {
             .buttonStyle(.plain)
             .padding(.horizontal, 7 * s)
             .padding(.vertical, 5 * s)
-            .background(RoundedRectangle(cornerRadius: 7 * s).fill(Palette.sectionFill))
+            .background(box(7 * s, boxy).fill(Palette.sectionFill))
             if ui.doneOpen {
                 ForEach(done) { item in
                     RowOrEditor(item: item, ctx: "done", showCat: true, store: store, ui: ui)
@@ -933,6 +959,7 @@ struct Header: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var ui: UIState
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
 
     private func iconButton(_ name: String, _ help: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -970,7 +997,7 @@ struct Header: View {
                     .padding(.horizontal, 7 * s)
                     .padding(.vertical, 2 * s)
                     .foregroundStyle(Palette.red)
-                    .background(Capsule().fill(Palette.red.opacity(0.13)))
+                    .background(pill(boxy).fill(Palette.red.opacity(0.13)))
                     .fixedSize()
             }
             if !ui.mini {
@@ -1000,6 +1027,29 @@ struct Buddy: View {
     let urgent: Int
     var phase: Double? = nil     // 그림 저장·시험용: 시각을 고정
     @Environment(\.uiScale) private var s
+    @Environment(\.boxy) private var boxy
+
+    /// 「네모(개발자 도구)」 캐릭터: 예전 윈도우(Tk smooth) 모양과 같은 곡선 — 모서리가 r/2 만큼만 2차 곡선으로 둥글다.
+    /// 윈도우 tk_smooth_points 와 같은 공식(변의 가운데점을 지나고 꼭짓점을 조절점으로)
+    static func tkShape(_ rc: CGRect, _ r0: CGFloat) -> Path {
+        let r = min(r0, rc.width / 2, rc.height / 2), h = r / 2
+        var p = Path()
+        p.move(to: CGPoint(x: rc.minX + h, y: rc.minY))
+        p.addLine(to: CGPoint(x: rc.maxX - h, y: rc.minY))
+        p.addQuadCurve(to: CGPoint(x: rc.maxX, y: rc.minY + h), control: CGPoint(x: rc.maxX, y: rc.minY))
+        p.addLine(to: CGPoint(x: rc.maxX, y: rc.maxY - h))
+        p.addQuadCurve(to: CGPoint(x: rc.maxX - h, y: rc.maxY), control: CGPoint(x: rc.maxX, y: rc.maxY))
+        p.addLine(to: CGPoint(x: rc.minX + h, y: rc.maxY))
+        p.addQuadCurve(to: CGPoint(x: rc.minX, y: rc.maxY - h), control: CGPoint(x: rc.minX, y: rc.maxY))
+        p.addLine(to: CGPoint(x: rc.minX, y: rc.minY + h))
+        p.addQuadCurve(to: CGPoint(x: rc.minX + h, y: rc.minY), control: CGPoint(x: rc.minX, y: rc.minY))
+        p.closeSubpath()
+        return p
+    }
+
+    private func shape(_ rc: CGRect, _ r: CGFloat) -> Path {
+        boxy ? Buddy.tkShape(rc, r) : Path(roundedRect: rc, cornerRadius: r)
+    }
 
     var body: some View {
         Group {
@@ -1018,8 +1068,8 @@ struct Buddy: View {
                     .foregroundStyle(.white)
                     .padding(.horizontal, 5 * s)
                     .frame(minWidth: 18 * s, minHeight: 18 * s)
-                    .background(Capsule().fill(Color(red: 0.86, green: 0.16, blue: 0.16)))
-                    .overlay(Capsule().stroke(.white, lineWidth: 1.5))
+                    .background(pill(boxy).fill(Color(red: 0.86, green: 0.16, blue: 0.16)))
+                    .overlay(pill(boxy).stroke(.white, lineWidth: 1.5))
                     .padding(3 * s)
             }
         }
@@ -1048,21 +1098,23 @@ struct Buddy: View {
             // 발 두 개(번갈아 까딱)
             for (i, dx) in [-10.0, 10.0].enumerated() {
                 let k = sin(t * speed + (i == 0 ? 0 : .pi)) * 1.6 * u
-                g.fill(Path(roundedRect: CGRect(x: cx + dx * u - 5 * u, y: ground - 8 * u - lift * 0.5 + k,
-                                                width: 10 * u, height: 8 * u), cornerRadius: 3.5 * u),
+                g.fill(shape(CGRect(x: cx + dx * u - 5 * u, y: ground - 8 * u - lift * 0.5 + k,
+                                    width: 10 * u, height: 8 * u), 3.5 * u),
                        with: .color(skin.opacity(0.92)))
             }
             // 팔(몸 옆에서 흔들)
             for dx in [-1.0, 1.0] {
                 let wave = sin(t * speed * 1.0 + (dx > 0 ? 0.8 : 0)) * 3 * u
-                g.fill(Path(roundedRect: CGRect(x: cx + dx * (bw / 2 + 1 * u) - 4 * u, y: top + bh * 0.48 + wave,
-                                                width: 8 * u, height: 12 * u), cornerRadius: 4 * u),
+                g.fill(shape(CGRect(x: cx + dx * (bw / 2 + 1 * u) - 4 * u, y: top + bh * 0.48 + wave,
+                                    width: 8 * u, height: 12 * u), 4 * u),
                        with: .color(skin))
             }
             // 몸
-            g.fill(Path(roundedRect: bodyRect, cornerRadius: 15 * u), with: .color(skin))
-            g.fill(Path(roundedRect: bodyRect.insetBy(dx: 6 * u, dy: 5 * u).offsetBy(dx: -3 * u, dy: -3 * u),
-                        cornerRadius: 10 * u), with: .color(.white.opacity(0.10)))
+            g.fill(shape(bodyRect, 15 * u), with: .color(skin))
+            if !boxy {   // 은은한 윗빛 — 네모 모양은 평평하게(윈도우와 같게)
+                g.fill(Path(roundedRect: bodyRect.insetBy(dx: 6 * u, dy: 5 * u).offsetBy(dx: -3 * u, dy: -3 * u),
+                            cornerRadius: 10 * u), with: .color(.white.opacity(0.10)))
+            }
             // 눈: 3.7초마다 깜빡, 천천히 좌우를 본다
             let blink = t.truncatingRemainder(dividingBy: 3.7) < 0.14
             let look = sin(t * 0.6) * 2.4 * u
@@ -1105,6 +1157,7 @@ struct RootView: View {
                       : store.urgent.map { "· " + $0.title }.joined(separator: "\n"))
                 .ignoresSafeArea()
                 .environment(\.uiScale, s)
+                .environment(\.boxy, ui.style == "square")
         } else {
             panelBody(s)
         }
@@ -1146,6 +1199,7 @@ struct RootView: View {
         .background(Palette.background)
         .ignoresSafeArea()
         .environment(\.uiScale, s)
+        .environment(\.boxy, ui.style == "square")
     }
 }
 
@@ -1222,6 +1276,28 @@ final class TodoPanel: NSPanel {
     }
 }
 
+/// 창 크기 기록(사용자 12/8 「쓰는 것에 디버그 로그를 달아 둬, 문제 생기면 알려 줄게」).
+/// ~/Library/Application Support/ClTodo/debug.log, 1MB 넘으면 앞쪽을 버리고 새로 쓴다. 시험 모드에서는 안 씀.
+enum DebugLog {
+    static var enabled = true
+    static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("ClTodo/debug.log")
+    private static let fmt: DateFormatter = { let f = DateFormatter(); f.dateFormat = "MM-dd HH:mm:ss.SSS"; return f }()
+    static func write(_ msg: String) {
+        guard enabled else { return }
+        let line = "\(fmt.string(from: Date())) \(msg)\n"
+        let fm = FileManager.default
+        if let a = try? fm.attributesOfItem(atPath: url.path), let n = a[.size] as? NSNumber, n.intValue > 1_000_000 {
+            try? fm.removeItem(at: url)
+        }
+        if let h = try? FileHandle(forWritingTo: url) {
+            h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
+        } else {
+            try? line.data(using: .utf8)!.write(to: url)
+        }
+    }
+}
+
 let showNotification = Notification.Name("io.github.lie-0022.cltodo.show")
 
 final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
@@ -1250,6 +1326,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         self.testMode = testMode
         self.ui = UIState(persist: !testMode)
         super.init()
+        DebugLog.enabled = !testMode
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1437,6 +1514,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         op.submenu = opSub
         menu.addItem(op)
 
+        let st = NSMenuItem(title: "모양", action: nil, keyEquivalent: "")
+        let stSub = NSMenu()
+        for (v, label) in [("round", "둥글게 (기본)"), ("square", "네모 (개발자 도구)")] {
+            let it = menuItem(label, #selector(chooseStyle(_:)))
+            it.representedObject = v
+            it.state = ui.style == v ? .on : .off
+            stSub.addItem(it)
+        }
+        st.submenu = stSub
+        menu.addItem(st)
+
         menu.addItem(menuItem("위치 처음으로", #selector(resetPosition)))
         menu.addItem(menuItem("데이터 파일 보기", #selector(openDataFolder)))
         menu.addItem(.separator())
@@ -1461,6 +1549,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     @objc private func togglePet() { if ui.pet { ui.expandFromPet() } else { ui.pet = true } }
     @objc private func chooseScale(_ sender: NSMenuItem) {
         if let v = sender.representedObject as? Double { setScale(v) }
+    }
+    /// 모양: 둥글게 / 네모(개발자 도구) — 윈도우 App.set_style 과 같은 설정
+    @objc private func chooseStyle(_ sender: NSMenuItem) {
+        if let v = sender.representedObject as? String { ui.style = v }
     }
     @objc private func setOpacity(_ sender: NSMenuItem) {
         guard let v = sender.representedObject as? Double else { return }
@@ -1541,6 +1633,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 
     private func applyMode() {
+        DebugLog.write("모드 바꿈 compact=\(ui.compact) mini=\(ui.mini) pet=\(ui.pet) petSized=\(petSized) 창=\(Int(panel.frame.width))x\(Int(panel.frame.height))")
         let s = CGFloat(ui.scale)
         let sc = screenFrame
         let f = panel.frame
@@ -1590,12 +1683,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.fitCompact() }
     }
 
+    private var fitRetries = 0
+
     private func fitCompact() {
         guard fitsContent, let measurer = measurer, let panel = panel else { return }
-        let size = measurer.sizeThatFits(in: CGSize(width: panel.frame.width, height: 4000))
+        // 재는 쪽(창에 안 붙은 화면)이 아직 바꾸기 전 전체 목록을 들고 있을 때가 있다. 전체 목록은 높이가
+        // 정해지지 않아(스크롤) 주는 만큼 다 차지하므로 화면 85%로 쭉 늘어났다(사용자 12/8 「바로 줄이기 누르면 한 번씩 길어짐」).
+        // → 잴 때마다 지금 상태로 새로 그리게 하고, 두 높이로 재 봐서 결과가 다르면(높이가 안 정해진 화면) 적용하지 않고 잠깐 뒤 다시 잰다.
+        measurer.rootView = RootView(store: store, ui: ui)
+        let w = panel.frame.width
+        let size = measurer.sizeThatFits(in: CGSize(width: w, height: 4000))
+        let probe = measurer.sizeThatFits(in: CGSize(width: w, height: 3000))
+        if abs(size.height - probe.height) > 1 {
+            DebugLog.write("높이 재기: 아직 옛 화면(\(Int(size.height)) vs \(Int(probe.height))) → 다시 #\(fitRetries + 1)")
+            if fitRetries < 20 {
+                fitRetries += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.fitCompact() }
+            }
+            return
+        }
+        fitRetries = 0
         let maxH = (panel.screen?.visibleFrame.height ?? 800) * 0.85
         let h = min(max(ceil(size.height), ui.mini ? 24 : 60), maxH)
-        if abs(panel.frame.height - h) > 0.5 { setHeightKeepingTop(h) }
+        if abs(panel.frame.height - h) > 0.5 {
+            DebugLog.write("높이 맞춤 mini=\(ui.mini) compact=\(ui.compact) 폭 \(Int(w)) 잰 높이 \(Int(size.height)) → \(Int(panel.frame.height))에서 \(Int(h))로")
+            setHeightKeepingTop(h)
+        }
     }
 
     /// macOS는 창 가장자리를 두 번 누르면 그 변을 화면 끝까지 늘린다(시스템 기본 기능, AppKit `_snapWindowSizeInDirection`).
@@ -1603,10 +1716,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     /// (사용자 12/7 「줄일 때 한 번씩 쭉 길어짐」). 이 기능은 끌기 조절이 아닐 때(inLiveResize 아님) 이 함수를 부르므로
     /// 그때는 크기를 그대로 둔다. 가장자리를 끌어 조절하는 것과 앱이 setFrame으로 바꾸는 것은 이 함수와 상관없다.
     func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
-        sender.inLiveResize ? frameSize : sender.frame.size
+        if !sender.inLiveResize { DebugLog.write("끌기 아닌 크기 변경 막음(가장자리 두 번 누르기 등) \(Int(frameSize.width))x\(Int(frameSize.height))") }
+        return sender.inLiveResize ? frameSize : sender.frame.size
+    }
+
+    private var lastLoggedSize = NSSize.zero
+    func windowDidResize(_ notification: Notification) {
+        guard !panel.inLiveResize else { return }
+        let sz = panel.frame.size
+        if abs(sz.height - lastLoggedSize.height) > 0.5 || abs(sz.width - lastLoggedSize.width) > 0.5 {
+            DebugLog.write("창 크기 \(Int(lastLoggedSize.width))x\(Int(lastLoggedSize.height)) → \(Int(sz.width))x\(Int(sz.height)) (mini=\(ui.mini) compact=\(ui.compact) pet=\(ui.pet))")
+            lastLoggedSize = sz
+        }
     }
 
     func windowDidEndLiveResize(_ notification: Notification) {
+        DebugLog.write("끌어서 크기 조절 끝 \(Int(panel.frame.width))x\(Int(panel.frame.height))")
+        lastLoggedSize = panel.frame.size
         if ui.pet { applyMode(); return }           // 캐릭터는 늘 정사각형
         if fitsContent {
             fitCompactSoon()
@@ -1637,11 +1763,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
         }
         var out: [String] = []
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [self] in
-            // 1) 투명 제목줄 자리(창 위쪽)에 있는 「접기」 단추를 클릭
+            // 1) 투명 제목줄 자리(창 위쪽)에 있는 「접기」 단추를 클릭(맨 오른쪽 「−」 바로 왼쪽: 여백 14 + 단추 20 + 간격 7 + 반 10)
             let s = CGFloat(ui.scale)
             let f = panel.frame
             let before = ui.compact
-            click(NSPoint(x: f.width - (14 + 10) * s, y: f.height - (11 + 9.5) * s))
+            click(NSPoint(x: f.width - (14 + 20 + 7 + 10) * s, y: f.height - (11 + 9.5) * s))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [self] in
                 out.append("접기 단추 \(before == ui.compact ? "안 눌림" : "눌림")(compact \(before)→\(ui.compact))")
                 ui.compact = before
@@ -1664,10 +1790,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSWindowDelegate, NS
     }
 }
 
-// MARK: - 확인용 그림 (--snapshot <png> [--compact] [--dark] [--scale 1.3] [--width 360])
+// MARK: - 확인용 그림 (--snapshot <png> [--compact] [--mini] [--pet] [--dark] [--square] [--scale 1.3] [--width 360] [--edit 구역|id] [--new 분류])
 
 @MainActor
-func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, pet: Bool = false, phase: Double = 0.6, dark: Bool, scale: Double, width: CGFloat, store: TodoStore) -> Bool {
+func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, pet: Bool = false, phase: Double = 0.6, dark: Bool, scale: Double, width: CGFloat, store: TodoStore,
+                    editKey: String? = nil, newIn: String? = nil, square: Bool = false) -> Bool {
     let app = NSApplication.shared
     let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
     app.appearance = appearance
@@ -1675,11 +1802,15 @@ func renderSnapshot(to path: String, compact: Bool, mini: Bool = false, pet: Boo
     ui.compact = compact
     ui.mini = mini
     ui.scale = scale
+    ui.editingKey = editKey     // 「구역|id」 — 그 자리 편집 칸 모양 확인용(윈도우와 비교, docs/DESIGN.md)
+    ui.newIn = newIn
+    ui.style = square ? "square" : "round"
     let view = Group {
         if pet {
             Buddy(urgent: store.urgent.count, phase: phase)
                 .frame(width: Size.pet * CGFloat(scale), height: Size.pet * CGFloat(scale))
                 .environment(\.uiScale, CGFloat(scale))
+                .environment(\.boxy, square)
         } else {
             RootView(store: store, ui: ui, snapshot: true)
                 .frame(width: width * CGFloat(scale))
@@ -1769,7 +1900,7 @@ if let out = argValue("--snapshot") {
                        phase: argValue("--phase").flatMap(Double.init) ?? 0.6, dark: args.contains("--dark"),
                        scale: argValue("--scale").flatMap(Double.init) ?? 1.0,
                        width: CGFloat(argValue("--width").flatMap(Double.init) ?? Double(Size.defaultWidth)),
-                       store: store)
+                       store: store, editKey: argValue("--edit"), newIn: argValue("--new"), square: args.contains("--square"))
     }
     print(ok ? "그림 저장: \(out)" : "그림 실패")
     exit(ok ? 0 : 1)
