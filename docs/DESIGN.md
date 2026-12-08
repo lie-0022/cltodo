@@ -92,10 +92,10 @@
 |---|---|---|
 | chevron.up / chevron.down | E70E / E70D | 접기·펴기 |
 | minus | E738 | 바로 줄이기·더 줄이기 |
-| rectangle.expand.vertical | E740 | 바 펴기 |
+| rectangle.expand.vertical | ECE7(세로선 + 위아래 꺾쇠) | 바 펴기 (네모+위아래 화살표를 다 가진 글자는 없음. E740 대각선·E8CB 정렬 모양보다 뜻이 가까움) |
 | chevron.right (펼치면 90° 돌림) | E76C / E70D | 분류 띠 |
 | plus | E710 | 분류에 추가 |
-| circle / checkmark.circle.fill | E739 / EC61 | 끝냄 체크 |
+| circle / checkmark.circle.fill | EA3A(CircleRing) / EC61 | 끝냄 체크 (E739 는 체크 상자=네모라 쓰면 안 됨) |
 | exclamationmark.circle.fill | 빨간 원 + 「!」(직접 그림) | 오늘·밀린 것 |
 | (윈도우만) ellipsis | E712 | 메뉴 |
 아이콘 글꼴이 없으면(리눅스 등) 같은 모양을 선으로 그린다. SF Symbols 그림은 애플 것이라 가져다 쓰지 않는다.

@@ -72,9 +72,11 @@ COLORS = {
                  sb="#5a5a5a"),
 }
 # SF Symbols 대신 윈도우 아이콘 글꼴(Segoe Fluent Icons·MDL2 Assets, 같은 번호). 글자처럼 매끄럽게 그려진다.
-ICON_GLYPHS = dict(chevron_up="", chevron_down="", chevron_open="", chevron_right="",
-                   minus="", plus="", ellipsis="", expand="", circle="",
-                   check_fill="")
+ICON_GLYPHS = dict(chevron_up="\ue70e", chevron_down="\ue70d", chevron_open="\ue70d", chevron_right="\ue76c",
+                   minus="\ue738", plus="\ue710", ellipsis="\ue712",
+                   expand="\uece7",        # 세로선 + 위아래 꺾쇠(맥 rectangle.expand.vertical 에 가장 가까움, 12/8 윈도우 글리프 확인표)
+                   circle="\uea3a",        # CircleRing. E739 는 「체크 상자(네모)」라 둥글게에서도 체크가 네모로 나왔다(12/8 윈도우 실기)
+                   check_fill="\uec61")    # CompletedSolid(초록 원 + 체크)
 
 
 def icon_font_family(root):
@@ -2709,12 +2711,17 @@ def selftest():
     check(f"글자 1.15배 → 폭 {w0}→{r.winfo_width()}", near(r.winfo_width(), w0 * 1.15, 0.03))
     app.set_scale(1.0)
     shot = os.environ.get("CLTODO_SHOT_WAIT")
-    if shot:   # 화면 확인용: 잠깐 띄워 둔다(CLTODO_SHOT_STYLE=square 면 네모 모양)
+    if shot:   # 화면 확인용: 잠깐 띄워 둔다(CLTODO_SHOT_STYLE=square 면 네모, CLTODO_SHOT_MODE=pet 이면 캐릭터)
         app.set_style(os.environ.get("CLTODO_SHOT_STYLE", "round"))
         app.set_mode(os.environ.get("CLTODO_SHOT_MODE", "full"))
-        r.geometry("+40+60")
         r.update()
-        print(f"GEOM {r.winfo_rootx()},{r.winfo_rooty()},{r.winfo_width()},{r.winfo_height()}", flush=True)
+        app.set_geo(x=app.I(160), y=app.I(160))      # 캐릭터 둘레까지 찍을 수 있게 화면 가장자리에서 띄운다
+        w_ = app.win()                                  # 캐릭터면 따로 띄운 캐릭터 창
+        w_.update()
+        if app.mode == "pet":
+            app.draw_pet(0.6)
+            w_.update()
+        print(f"GEOM {w_.winfo_rootx()},{w_.winfo_rooty()},{w_.winfo_width()},{w_.winfo_height()}", flush=True)
         r.after(int(float(shot) * 1000), r.destroy)
         r.mainloop()
     else:

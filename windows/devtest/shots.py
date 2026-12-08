@@ -11,6 +11,7 @@ src, demo, out = sys.argv[1], sys.argv[2], sys.argv[3]
 os.makedirs(out, exist_ok=True)
 shutil.copy(demo, "/w/shot.json")
 os.environ["CLTODO_DATA"] = "/w/shot.json"
+os.environ["CLTODO_PETWIN"] = "1"      # 윈도우처럼 캐릭터를 따로 띄운 창에(그 창의 투명색 #010203 은 찍은 뒤 뺀다)
 loader = importlib.machinery.SourceFileLoader("cltodo", src)
 spec = importlib.util.spec_from_loader("cltodo", loader)
 m = importlib.util.module_from_spec(spec)
@@ -66,13 +67,18 @@ mode("full")
 def snap_pet(name):
     side = app.I(m.SPEC["pet"])
     app.set_mode("pet")
-    app.set_geo(0, 0, side, side)
     r.update()
+    app.set_geo(0, 0, side, side)      # 캐릭터 창(app.win())
+    w_ = app.win()
+    w_.update()
+    app._stop_pet()
     app.draw_pet(0.6)                 # 맥 --snapshot --pet 과 같은 순간(phase 0.6)
-    r.update()
-    x, y = r.winfo_rootx(), r.winfo_rooty()
+    w_.update()
+    x, y = w_.winfo_rootx(), w_.winfo_rooty()
+    path = os.path.join(out, name + ".png")
+    # 윈도우는 창에서 #010203 을 투명하게 뚫는다 — 리눅스 가상 화면엔 그 기능이 없어 찍은 뒤 같은 색을 뺀다
     subprocess.run(["import", "-window", "root", "-crop", f"{side}x{side}+{x}+{y}", "+repage",
-                    os.path.join(out, name + ".png")], check=True)
+                    "-transparent", m.App.KEY, path], check=True)
     print(name, side, side, flush=True)
 
 

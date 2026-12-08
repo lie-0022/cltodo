@@ -30,7 +30,8 @@ for title, cells in PANELS.items():
         im = Image.open(p).convert("RGBA")
         if i % 2 == 0:                       # 맥 그림은 2배 → 1배로
             im = im.resize((im.width // 2, im.height // 2), Image.LANCZOS)
-        flat = Image.new("RGBA", im.size, (255, 255, 255, 255))   # 캐릭터 맥 그림은 바탕이 투명
+        # 캐릭터는 둘 다 바탕이 투명 → 바탕화면 색(#5b6b7d) 위에 놓아 흰 네모가 없는지 보이게
+        flat = Image.new("RGBA", im.size, (91, 107, 125, 255) if title == "캐릭터" else (255, 255, 255, 255))
         flat.alpha_composite(im)
         im = flat.convert("RGB")
         if title == "캐릭터":                # 작으니 3배로 키워 본다
