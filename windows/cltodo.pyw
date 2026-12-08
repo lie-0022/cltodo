@@ -30,6 +30,8 @@ import tkinter as tk   # noqa: E402
 from tkinter import font as tkfont   # noqa: E402
 
 WIN = os.name == "nt"
+# 캐릭터를 따로 띄운 창에 그릴지(윈도우: 투명 창). 리눅스 시험에서 같은 흐름을 돌려 보려면 CLTODO_PETWIN=1
+PETWIN = WIN or os.environ.get("CLTODO_PETWIN") == "1"
 FONT = "Malgun Gothic" if WIN else ("Apple SD Gothic Neo" if sys.platform == "darwin" else "Noto Sans CJK KR")
 UI_FILE = os.path.join(core.SUPPORT, "ui.json")
 STATUS_LABEL = {"todo": "할 일", "doing": "하는 중", "waiting": "답 기다림", "done": "끝"}
@@ -338,6 +340,46 @@ def win_tool_window(root):
         pass
 
 
+def _win_api():
+    import ctypes
+    from ctypes import wintypes as W
+    u = ctypes.windll.user32
+    u.GetParent.argtypes = [W.HWND]
+    u.GetParent.restype = W.HWND
+    u.GetWindowLongW.argtypes = [W.HWND, ctypes.c_int]
+    u.GetWindowLongW.restype = ctypes.c_long
+    u.SetWindowLongW.argtypes = [W.HWND, ctypes.c_int, ctypes.c_long]
+    u.SetWindowLongW.restype = ctypes.c_long
+    u.SetLayeredWindowAttributes.argtypes = [W.HWND, W.DWORD, ctypes.c_ubyte, W.DWORD]
+    return u
+
+
+def win_color_key(w, key, alpha=1.0):
+    """창을 겹침 창(WS_EX_LAYERED)으로 만들고 key 색을 투명하게 — Tk 의 -transparentcolor 와 같은 일을 한 번 더 확실히"""
+    if not WIN:
+        return
+    try:
+        u = _win_api()
+        hwnd = u.GetParent(w.winfo_id()) or w.winfo_id()
+        u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x80000)          # GWL_EXSTYLE, WS_EX_LAYERED
+        r_, g_, b_ = (int(key[i:i + 2], 16) for i in (1, 3, 5))
+        u.SetLayeredWindowAttributes(hwnd, r_ | (g_ << 8) | (b_ << 16), int(alpha * 255 + 0.5), 0x1 | 0x2)  # COLORKEY|ALPHA
+    except Exception as ex:
+        dlog(f"투명색 직접 지정 실패: {ex!r}")
+
+
+def win_exstyle(w):
+    """기록용: 창의 확장 스타일(겹침 0x80000 · 도구 창 0x80 들어 있는지)"""
+    if not WIN:
+        return ""
+    try:
+        u = _win_api()
+        hwnd = u.GetParent(w.winfo_id()) or w.winfo_id()
+        return f"exstyle=0x{u.GetWindowLongW(hwnd, -20) & 0xFFFFFFFF:x}"
+    except Exception:
+        return ""
+
+
 class Tray:
     """알림 영역 아이콘(맥 메뉴 막대 아이콘과 같은 구실). 왼쪽 클릭 = 위젯 숨기기·보이기, 오른쪽 클릭 = 맥 메뉴 막대와 같은 메뉴.
     윈도우 API(Shell_NotifyIcon)를 ctypes 로 직접 부른다 — 따로 깔 것 없음. 실패하면 조용히 빠진다(위젯은 그대로)."""
@@ -458,7 +500,7 @@ class Tray:
             items[i] = fn
             u.AppendMenuW(h, 0x8 if checked else 0, i, label)     # MF_CHECKED
         m = u.CreatePopupMenu()
-        visible = a.root.state() != "withdrawn"
+        visible = a.win().state() != "withdrawn"
         add(m, "위젯 숨기기" if visible else "위젯 보이기", a.toggle_visible)
         comp = a.base == "compact" if a.mode in ("mini", "pet") else a.mode == "compact"
         add(m, "펴기 (전체 보기)" if comp else "접기 (오늘·밀린 것만)",
@@ -701,6 +743,9 @@ class App:
         self._last_w = None
         self._geo_pending = None
         self._geo_token = 0
+        self.petwin = None           # (윈도우) 캐릭터 전용 투명 창
+        self._pet_shown = False      # 지금 캐릭터 창이 떠 있는지(그럼 위치·크기는 그 창 기준)
+        self._pet_entering = False   # 목록 창이 캐릭터 크기로 줄어드는 중(다 줄면 캐릭터 창으로 바꿈)
 
         r.title("클투두")
         r.attributes("-topmost", True)          # 다른 창보다 늘 위
@@ -795,11 +840,15 @@ class App:
     # ---- 창 위치·크기: Tk는 크기를 바꾸라고 한 직후엔 옛 크기를 알려 준다(위치만 바로 바뀜).
     #      그 옛 값으로 다시 계산하면 방금 바꾼 크기를 되돌려 버린다(12/8 시험에서 잡힘:
     #      캐릭터에서 펼친 폭이 틀어짐, 전체↔바를 오가면 높이 600이 남음). → 바꾸라고 한 값을 직접 기억한다.
+    def win(self):
+        """지금 보이는 창: 캐릭터 창이 떠 있으면 그 창, 아니면 목록 창"""
+        return self.petwin if self._pet_shown and self.petwin is not None else self.root
+
     def geo(self):
         """[x, y, w, h] — 아직 적용 안 된 요청까지 반영한 지금 창"""
         if self._geo_pending:
             return list(self._geo_pending)
-        r = self.root
+        r = self.win()
         return [r.winfo_x(), r.winfo_y(), r.winfo_width(), r.winfo_height()]
 
     def set_geo(self, x=None, y=None, w=None, h=None):
@@ -808,7 +857,7 @@ class App:
             if v is not None:
                 g[i] = int(round(v))
         self._geo_pending = g
-        self.root.geometry(f"{g[2]}x{g[3]}+{g[0]}+{g[1]}")
+        self.win().geometry(f"{g[2]}x{g[3]}+{g[0]}+{g[1]}")
         self._geo_token += 1
         tok = self._geo_token
         self.root.after(120, lambda: self._geo_settle(tok))
@@ -1588,8 +1637,15 @@ class App:
         if m == "pet":                       # 캐릭터로: 캐릭터를 먼저 보이고 창을 부드럽게 줄인다
             side = self.I(SPEC["pet"])
             self.ui["pre_pet_w"] = w
+            self._pet_entering = PETWIN      # 윈도우: 목록 창이 다 줄고 나서 투명 캐릭터 창으로 바꾼다
+
+            def entered():
+                self._pet_entering = False
+                if PETWIN:
+                    self._show_petwin()
+                self._remember()
             self.render()
-            self.animate((x, y, w, h), (x + w - side if right else x, y, side, side), done=self._remember)
+            self.animate((x, y, w, h), (x + w - side if right else x, y, side, side), done=entered)
         elif old == "pet":                   # 캐릭터에서: 목록을 그리고 창을 부드럽게 편다
             nw = int(self.ui.get("pre_pet_w") or self.I(SPEC["default_w"]))
             nw = max(nw, self.I(SPEC["min_w"]))
@@ -1659,47 +1715,107 @@ class App:
         self._remember()
 
     # ---- 캐릭터 (직접 그린 그림)
+    def _make_pet_canvas(self, parent):
+        cv = tk.Canvas(parent, highlightthickness=0, bd=0, cursor="hand2")
+        cv.bind("<Button-1>", self._pet_down)
+        cv.bind("<B1-Motion>", self._pet_move)
+        cv.bind("<ButtonRelease-1>", self._pet_up)
+        cv.bind("<Motion>", lambda e: self.tip.want(
+            cv, "\n".join("· " + i.get("title", "") for i in self.store.urgent()) or "눌러서 펴기", e.x_root, e.y_root))
+        cv.bind("<Leave>", lambda e: self.tip.hide())
+        return cv
+
     def show_pet(self, on):
-        r = self.root
+        if PETWIN:
+            # 윈도우: 캐릭터는 따로 만든 투명 창에 그린다(12/8 「캐릭터 뒤 흰 네모」). 예전엔 목록 창을 떠 있는 채로
+            # 투명 방식으로 바꿨는데, 둥근 모서리 설정과 겹쳐 투명이 안 먹고 바탕이 네모로 남았다.
+            if on:
+                if not self._pet_entering:   # 줄어드는 움직임 중이면 다 줄고 나서 바꾼다
+                    self._show_petwin()
+            else:
+                self._hide_petwin()
+            return
+        r = self.root   # 리눅스(시험용 가상 화면): 같은 창 안에 그린다
         if on:
             self.outer.pack_forget()
-            bg = self.KEY if WIN else self.c["bg"]
             if not getattr(self, "pet", None):
-                self.pet = tk.Canvas(r, highlightthickness=0, bd=0, cursor="hand2")
-                self.pet.bind("<Button-1>", self._pet_down)
-                self.pet.bind("<B1-Motion>", self._pet_move)
-                self.pet.bind("<ButtonRelease-1>", self._pet_up)
-                self.pet.bind("<Motion>", lambda e: self.tip.want(
-                    self.pet, "\n".join("· " + i.get("title", "") for i in self.store.urgent()) or "눌러서 펴기",
-                    e.x_root, e.y_root))
-                self.pet.bind("<Leave>", lambda e: self.tip.hide())
-            self.pet.configure(bg=bg)
-            r.configure(bg=bg)
-            self.round_corners(False)
-            if WIN:
-                try:
-                    r.attributes("-transparentcolor", self.KEY)
-                except tk.TclError:
-                    pass
+                self.pet = self._make_pet_canvas(r)
+            self.pet.configure(bg=self.c["bg"])
+            r.configure(bg=self.c["bg"])
             if not self.pet.winfo_ismapped():
                 self.pet.pack(fill="both", expand=True)
             if not getattr(self, "_pet_job", None):
                 self.draw_pet()
         else:
-            if getattr(self, "_pet_job", None):
-                r.after_cancel(self._pet_job)
-                self._pet_job = None
+            self._stop_pet()
             if getattr(self, "pet", None):
                 self.pet.pack_forget()
-            if WIN:
-                try:
-                    r.attributes("-transparentcolor", "")
-                except tk.TclError:
-                    pass
             r.configure(bg=self.c["line"])
-            self.round_corners(True)
             if not self.outer.winfo_ismapped():
                 self.outer.pack(fill="both", expand=True, padx=1, pady=1)
+
+    def _stop_pet(self):
+        if getattr(self, "_pet_job", None):
+            self.root.after_cancel(self._pet_job)
+            self._pet_job = None
+
+    def _show_petwin(self):
+        """(윈도우) 캐릭터 창을 지금 창 자리에 띄우고 목록 창은 숨긴다. 투명색은 처음 띄우기 전에 정해 둔다."""
+        r, side = self.root, self.I(SPEC["pet"])
+        alpha = float(self.ui.get("opacity", 1.0))
+        if self.petwin is None:
+            pw = self.petwin = tk.Toplevel(r)
+            pw.withdraw()
+            pw.overrideredirect(True)
+            pw.attributes("-topmost", True)
+            pw.configure(bg=self.KEY)
+            if WIN:
+                try:
+                    pw.attributes("-transparentcolor", self.KEY)
+                except tk.TclError as ex:
+                    dlog(f"캐릭터 창 투명색 실패: {ex!r}")
+            self.pet = self._make_pet_canvas(pw)
+            self.pet.configure(bg=self.KEY)
+            self.pet.pack(fill="both", expand=True)
+        pw = self.petwin
+        try:
+            pw.attributes("-alpha", alpha)
+        except tk.TclError:
+            pass
+        if not self._pet_shown:
+            x, y, _, _ = self.geo()                 # 목록 창(이 줄어든) 자리
+            self._geo_pending = None
+            pw.geometry(f"{side}x{side}+{x}+{y}")
+            pw.deiconify()
+            pw.lift()
+            pw.attributes("-topmost", True)
+            pw.update_idletasks()
+            win_tool_window(pw)
+            win_color_key(pw, self.KEY, alpha)
+            r.withdraw()
+            self._pet_shown = True
+            key = pw.attributes("-transparentcolor") if WIN else "(리눅스 시험)"
+            dlog(f"캐릭터 창 보임 {side}x{side}+{x}+{y} 투명색={key!r} {win_exstyle(pw)}")
+        if not getattr(self, "_pet_job", None):
+            self.draw_pet()
+
+    def _hide_petwin(self):
+        """(윈도우) 캐릭터 창을 숨기고 목록 창을 그 자리에서 다시 보인다(펴는 움직임은 set_mode 가)"""
+        if not self._pet_shown:
+            return
+        x, y, w, h = self.geo()
+        self._stop_pet()
+        self._pet_shown = False
+        self._geo_pending = None
+        r = self.root
+        self.set_geo(x, y, w, h)
+        r.deiconify()
+        r.lift()
+        r.attributes("-topmost", True)
+        win_tool_window(r)
+        self.round_corners(True)
+        self.petwin.withdraw()
+        dlog("캐릭터 창 숨김 → 목록 창")
 
     def _pet_down(self, e):
         self.tip.hide()
@@ -1715,6 +1831,8 @@ class App:
 
     def _pet_up(self, e):
         if self._pet_moved:
+            g = self.geo()
+            dlog(f"캐릭터 옮김 → {g[0]},{g[1]}")
             self._remember()
         else:
             self.set_mode("full")      # 누르면 쫙 펼친다(맥: 접힘·바도 풀고 전체로)
@@ -1723,7 +1841,7 @@ class App:
         """숨 쉬듯 통통 뛰고, 눈을 깜빡이고, 두리번거린다. 급한 일이 있으면 빨간 숫자를 단다."""
         cv = self.pet
         once = t is not None
-        if not once and not self.root.winfo_viewable():   # 숨겨 둔 동안은 그리지 않는다
+        if not once and not cv.winfo_viewable():   # 숨겨 둔 동안은 그리지 않는다
             self._pet_job = self.root.after(250, self.draw_pet)
             return
         t = time.time() if t is None else t
@@ -1912,10 +2030,12 @@ class App:
 
     def set_opacity(self, v):
         self.ui["opacity"] = v
-        try:
-            self.root.attributes("-alpha", v)
-        except tk.TclError:
-            pass
+        for w_ in (self.root, self.petwin):
+            if w_ is not None:
+                try:
+                    w_.attributes("-alpha", v)
+                except tk.TclError:
+                    pass
         self.save_ui()
 
     def open_folder(self):
@@ -1942,10 +2062,11 @@ class App:
                     os.remove(SHOW_FILE)
                 except OSError:
                     pass
-                self.root.deiconify()
-                self.root.lift()
-                self.root.attributes("-topmost", True)
-                win_tool_window(self.root)
+                w_ = self.win()
+                w_.deiconify()
+                w_.lift()
+                w_.attributes("-topmost", True)
+                win_tool_window(w_)
             if self.store.reload() or day_changed:
                 if self.editing and not any(i.get("id") == self.editing[1] for i in self.store.data["items"]):
                     self.close_editor()               # 고치던 항목이 바깥에서 지워짐
@@ -1968,13 +2089,13 @@ class App:
 
     def toggle_visible(self):
         """위젯 숨기기·보이기(맥 메뉴 막대 「위젯 숨기기/보이기」, 알림 영역 아이콘 왼쪽 클릭)"""
-        r = self.root
+        r = self.win()
         if r.state() == "withdrawn":
             r.deiconify()
             r.lift()
             r.attributes("-topmost", True)
             win_tool_window(r)
-            if self.mode != "pet":
+            if r is self.root:
                 self.round_corners(True)
             dlog("위젯 보이기")
         else:
@@ -2479,12 +2600,19 @@ def selftest():
     app.set_mode("pet")
     r.update()
     app.draw_pet(0.6)
-    check("캐릭터 모드: 창이 정사각형으로 줄어듦", abs(r.winfo_width() - app.I(SPEC["pet"])) <= 2
+    pg = app.geo()
+    check(f"캐릭터 모드: 창이 정사각형으로 줄어듦 {pg[2]}x{pg[3]}", abs(pg[2] - app.I(SPEC["pet"])) <= 2
           and len(app.pet.find_all()) > 5)
+    if PETWIN:
+        check("캐릭터는 따로 띄운 창 · 목록 창은 숨김", app.petwin is not None and app.root.state() == "withdrawn"
+              and app.petwin.state() != "withdrawn")
+    if WIN:
+        check("캐릭터 창 뒤가 투명(투명색 지정됨)", app.petwin.attributes("-transparentcolor") not in ("", None))
     app._pet_down(type("E", (), {"x_root": 10, "y_root": 10})())
     app._pet_up(None)
     r.update()
-    check("캐릭터 누르면 전체로 펼쳐짐", app.mode == "full" and r.winfo_width() >= app.I(SPEC["min_w"]))
+    check("캐릭터 누르면 전체로 펼쳐짐", app.mode == "full" and app.geo()[2] >= app.I(SPEC["min_w"])
+          and (not PETWIN or (app.root.state() != "withdrawn" and app.petwin.state() == "withdrawn")))
     # 바 → 펴면 들어오기 전 모드(접힘)로
     app.set_mode("compact")
     app.set_mode("mini")

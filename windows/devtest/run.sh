@@ -22,6 +22,8 @@ echo "== 자체 시험"
 docker exec -e DISPLAY=:99 -e CLTODO_DATA=/w/data.json $NAME sh -c 'cp /w/demo.json /w/data.json; python3 /src/windows/cltodo.pyw --selftest' | tee "$OUT/selftest.txt"
 echo "== 진짜 클릭·입력(xdotool)"
 docker exec $NAME python3 /w/interact.py /src/windows/cltodo.pyw /w/demo.json | tee "$OUT/interact.txt" || true
+echo "== 진짜 클릭·입력 — 윈도우처럼 캐릭터를 따로 띄운 창으로(CLTODO_PETWIN=1)"
+docker exec -e CLTODO_PETWIN=1 $NAME python3 /w/interact.py /src/windows/cltodo.pyw /w/demo.json | tee "$OUT/interact-petwin.txt" || true
 echo "== 모드별 그림"
 docker exec -e DISPLAY=:99 $NAME python3 /w/shots.py /src/windows/cltodo.pyw /w/demo.json /w/out
 echo "== 시연 영상(약 24초씩, 둥글게·네모)"
