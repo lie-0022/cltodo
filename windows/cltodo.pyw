@@ -4,8 +4,10 @@
 맥용 앱(Sources/main.swift)과 같은 데이터 파일(todos.json)을 쓴다. 파이썬만 있으면 돌고 따로 깔 것이 없다.
 데이터는 1초마다 다시 읽고, 고칠 때는 todo.py 와 같은 잠금을 잡고 「다시 읽기 → 그 항목만 고치기 → 한 번에 쓰기」.
 
-  pythonw cltodo.pyw            켜기
-  python  cltodo.pyw --selftest 시험(시험용 데이터에서만: CLTODO_DATA 지정 필요)
+  pythonw cltodo.pyw              켜기
+  pythonw cltodo.pyw --keepalive  지킴이로 켜기(시작프로그램·시작 메뉴 바로 가기): 비정상으로 꺼지면 다시 켠다(윈도우)
+  python  cltodo.pyw --make-icon 경로.ico   바로 가기용 앱 아이콘만 쓰고 끝(설치 스크립트용, 창 없음)
+  python  cltodo.pyw --selftest   시험(시험용 데이터에서만: CLTODO_DATA 지정 필요)
 
 화면 모양·여백·색·움직임은 docs/DESIGN.md(맥 실측)를 따른다. 고칠 때는 맥·윈도우·그 문서를 같이 고친다.
 
@@ -151,18 +153,128 @@ def due_badge(due, today):
 
 DEBUG_LOG = os.path.join(core.SUPPORT, "debug.log")
 SHOW_FILE = os.path.join(core.SUPPORT, "show.signal")   # 두 번째로 켜진 것이 남기는 「보여 줘」 신호
+CRASH_LOG = os.path.join(core.SUPPORT, "crash.log")     # faulthandler 스택 + 지킴이의 「끝남」 줄
+STDERR_LOG = os.path.join(core.SUPPORT, "stderr.log")   # 지킴이가 띄운 위젯이 stderr 로 낸 것(파이썬 치명 오류 글 등)
+APP_ICON_FG = "#d97757"   # --make-icon(바로 가기 아이콘) 색: 밝은·어두운 시작 메뉴 둘 다에서 보이게 캐릭터 색
+
+
+def start_menu_dir(*parts):
+    """%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs 아래"""
+    return os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", *parts)
 
 
 def startup_link():
-    return os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup", "클투두.lnk")
+    return start_menu_dir("Startup", "클투두.lnk")
+
+
+def start_menu_link():
+    """설치 스크립트가 만드는 시작 메뉴 「클투두」(꺼지거나 숨긴 위젯을 다시 여는 곳)"""
+    return start_menu_dir("클투두.lnk")
+
+
+# 작업 관리자 「시작 앱」·설정 > 앱 > 시작에서 끄면 윈도우는 바로 가기를 그대로 두고 여기에 「꺼짐」을 적는다
+STARTUP_APPROVED = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
+
+
+def startup_approved_value():
+    """그 기록(바이트). 없으면 None(= 켜짐). 읽기만 한다."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED) as k:
+            v = winreg.QueryValueEx(k, os.path.basename(startup_link()))[0]
+        return bytes(v) if isinstance(v, (bytes, bytearray)) else None
+    except (OSError, ImportError):
+        return None
+
+
+def startup_disabled(v):
+    """기록의 첫 바이트가 홀수(03·07…)면 꺼 둔 것. 짝수(02·06…)거나 기록이 없으면 켜짐"""
+    return bool(v) and v[0] % 2 == 1
+
+
+def startup_state():
+    """로그인 때 자동 실행: "on" · "off"(바로 가기 없음) · "disabled"(바로 가기는 있는데 작업 관리자 등에서 꺼 둠)"""
+    if not WIN or not os.path.exists(startup_link()):
+        return "off"
+    return "disabled" if startup_disabled(startup_approved_value()) else "on"
 
 
 def startup_on():
-    return WIN and os.path.exists(startup_link())
+    return startup_state() == "on"
+
+
+def startup_label(state):
+    return "로그인 때 자동 실행" + (" (작업 관리자에서 꺼짐)" if state == "disabled" else "")
+
+
+def clear_startup_approved():
+    """작업 관리자에서 꺼 둔 기록을 지운다 — 사용자가 메뉴로 직접 켤 때만(맥 turnOn 의 launchctl enable 과 같은 구실)"""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_APPROVED, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, os.path.basename(startup_link()))
+    except OSError:
+        pass
+
+
+def pythonw():
+    """창 없는 파이썬(pythonw.exe)이 있으면 그것, 없으면 지금 파이썬"""
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return pyw if os.path.exists(pyw) else sys.executable
+
+
+def write_shortcut(lnk, target, args="", workdir="", desc="", icon=None):
+    """바로 가기(.lnk)를 쓴다. IShellLinkW 를 ctypes 로 직접 불러서 한글·「—」 같은 글자도 그대로 남는다
+    (WScript.Shell 은 ANSI 코드 페이지를 거쳐 「—」가 「?」로 바뀌고, 코드 페이지 밖 글자가 든 경로에선 아예 실패한다)."""
+    import ctypes
+    from ctypes import wintypes as W
+    ole32 = ctypes.oledll.ole32          # HRESULT 가 실패면 OSError 로 올라온다
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("d1", ctypes.c_uint32), ("d2", ctypes.c_uint16), ("d3", ctypes.c_uint16),
+                    ("d4", ctypes.c_ubyte * 8)]
+
+    def guid(s):
+        g = GUID()
+        ole32.CLSIDFromString(s, ctypes.byref(g))
+        return g
+
+    def vtbl(obj, i):
+        return ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents[i]
+
+    def call(obj, i, types, *args):   # COM 메서드: vtable 의 i 번째(0~2 는 IUnknown)
+        return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *types)(vtbl(obj, i))(obj, *args)
+
+    try:
+        ole32.CoInitializeEx(None, 0x2)   # COINIT_APARTMENTTHREADED. 이미 됐으면 S_FALSE(그래도 짝 맞춰 푼다)
+        uninit = True
+    except OSError:
+        uninit = False                    # 다른 방식으로 이미 초기화됨 — 그대로 쓴다
+    link, pf = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        ole32.CoCreateInstance(ctypes.byref(guid("{00021401-0000-0000-C000-000000000046}")), None, 1,   # ShellLink
+                               ctypes.byref(guid("{000214F9-0000-0000-C000-000000000046}")),            # IShellLinkW
+                               ctypes.byref(link))
+        call(link, 20, (W.LPCWSTR,), target)                       # SetPath
+        call(link, 11, (W.LPCWSTR,), args)                         # SetArguments
+        call(link, 9, (W.LPCWSTR,), workdir)                       # SetWorkingDirectory
+        call(link, 7, (W.LPCWSTR,), desc)                          # SetDescription
+        if icon:
+            call(link, 17, (W.LPCWSTR, ctypes.c_int), icon, 0)     # SetIconLocation
+        iid_pf = guid("{0000010B-0000-0000-C000-000000000046}")   # IPersistFile
+        call(link, 0, (ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)), ctypes.byref(iid_pf), ctypes.byref(pf))
+        call(pf, 6, (W.LPCWSTR, W.BOOL), lnk, True)                # IPersistFile::Save
+    finally:
+        for o in (pf, link):
+            if o.value:
+                ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl(o, 2))(o)   # Release
+        if uninit:
+            ctypes.windll.ole32.CoUninitialize()
 
 
 def set_startup(on):
-    """시작프로그램 바로 가기를 만들거나 지운다(install.ps1 이 만드는 것과 같은 것)"""
+    """시작프로그램 바로 가기를 만들거나 지운다(install.ps1 이 만드는 것과 같은 것: 지킴이 --keepalive 로 켬).
+    켤 때는 작업 관리자에서 꺼 둔 기록도 지운다(사용자가 메뉴로 직접 켠 것이므로)."""
     if not WIN:
         return False
     lnk = startup_link()
@@ -171,30 +283,235 @@ def set_startup(on):
             if os.path.exists(lnk):
                 os.remove(lnk)
             return True
-        import subprocess
-        exe = sys.executable
-        pyw = os.path.join(os.path.dirname(exe), "pythonw.exe")
-        target = pyw if os.path.exists(pyw) else exe
         me = os.path.abspath(__file__)
-        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CL_LNK);"
-              "$s.TargetPath=$env:CL_EXE;$s.Arguments='\"'+$env:CL_PYW+'\" --keepalive';"
-              "$s.WorkingDirectory=$env:CL_DIR;$s.Description='클투두 — 떠 있는 할일 창';$s.Save()")
-        env = dict(os.environ, CL_LNK=lnk, CL_EXE=target, CL_PYW=me, CL_DIR=os.path.dirname(me))
-        subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], env=env,
-                       creationflags=0x08000000, timeout=20, check=True)   # CREATE_NO_WINDOW
+        ico = os.path.join(HERE, "cltodo.ico")      # 설치 스크립트가 --make-icon 으로 만들어 둔 것
+        os.makedirs(os.path.dirname(lnk), exist_ok=True)
+        write_shortcut(lnk, pythonw(), f'"{me}" --keepalive', HERE, "클투두 — 떠 있는 할일 창",
+                       ico if os.path.exists(ico) else None)
+        clear_startup_approved()
         return os.path.exists(lnk)
-    except Exception:
+    except Exception as ex:
+        dlog(f"자동 실행 바꾸기 실패: {ex!r}")
         return False
+
+
+def installed_copy(here=None, env=None):
+    """설치본(%APPDATA%\\ClTodo\\bin)에서 시험용 환경 변수(CLTODO_HOME·CLTODO_DATA) 없이 도는지.
+    「업데이트」는 이때만 — 저장소 사본·시험 인스턴스에서 누르면 get.ps1 이 진짜 설치본을 덮고 사용자의 위젯·지킴이를 껐다(12/10 검토).
+    here·env 는 시험용(기본: 이 파일 폴더·지금 환경 변수)"""
+    here = HERE if here is None else here
+    env = os.environ if env is None else env
+    if not WIN or env.get("CLTODO_HOME") or env.get("CLTODO_DATA") or not env.get("APPDATA"):
+        return False
+    want = os.path.join(env["APPDATA"], "ClTodo", "bin")
+
+    def norm(p):          # 대소문자·끝 \·짧은 이름(ADMINI~1)·연결(junction)이 달라도 같은 곳이면 같게
+        try:
+            return os.path.normcase(os.path.realpath(p))
+        except (OSError, ValueError):
+            return os.path.normcase(os.path.abspath(p))
+    return norm(here) == norm(want)
+
+
+def update_script(here=None, env=None):
+    """메뉴 「업데이트」가 부를 get.ps1(설치본 bin 에 있음). 설치본이 아니거나(저장소 사본·시험) 파일이 없으면 None"""
+    here = HERE if here is None else here
+    p = os.path.join(here, "get.ps1")
+    return p if installed_copy(here, env) and os.path.exists(p) else None
+
+
+UPDATE_MARKS = ("업데이트 실패", "업데이트(메뉴): 버전", "이미 설치·업데이트 중")   # get.ps1·install.ps1 이 debug.log 에 남기는 결과 줄
+UPDATE_OWN = ("알림: ", "업데이트 시작:", "업데이트 띄움", "업데이트 지켜보기")     # 위젯 자신이 남기는 줄(결과로 보지 않음)
+# 「업데이트(메뉴): 버전 …」 줄 가운데 실패인 것: 새 버전이 안 켜져 되돌림(·되돌리려 했지만 못 함) · 끝에 「— 문제: …」
+UPDATE_BAD = ("되돌림", "되돌리", "안 켜져서", "— 문제:")
+
+
+def debug_log_size():
+    """debug.log 의 지금 크기(없으면 0) — 그 뒤에 붙는 줄만 보려고"""
+    try:
+        return os.path.getsize(DEBUG_LOG)
+    except OSError:
+        return 0
+
+
+def update_result_line(pos, marks=UPDATE_MARKS):
+    """debug.log 의 pos 바이트 뒤에 get.ps1·install.ps1 이 남긴 업데이트 결과 줄 중 마지막 것(앞 시각은 뺀 글). 없으면 None.
+    위젯 자신이 남긴 줄(「알림: …」 등)은 뺀다. 그사이 debug.log 가 커서 debug.log.1 로 넘어갔으면(지금 크기가 pos 보다 작음)
+    그 파일의 pos 뒤와 새 파일 전체를 본다"""
+    chunks = []
+    size = debug_log_size()
+    for path, start in ((DEBUG_LOG + ".1", pos), (DEBUG_LOG, 0)) if size < pos else ((DEBUG_LOG, pos),):
+        try:
+            with open(path, "rb") as f:
+                end = f.seek(0, os.SEEK_END)
+                at = max(0, start, end - 64000)
+                f.seek(at)
+                raw = f.read()
+        except OSError:
+            continue
+        if at > start:                                  # 중간에서 잘랐으면 반쪽 첫 줄은 버린다
+            raw = raw.split(b"\n", 1)[-1]
+        chunks.append(raw.decode("utf-8", "replace"))
+    found = None
+    for line in "\n".join(chunks).splitlines():
+        parts = line.split(" ", 2)                      # 「MM-dd HH:mm:ss.fff 글」
+        msg = (parts[2] if len(parts) == 3 else line).strip()
+        if any(k in msg for k in marks) and not msg.startswith(UPDATE_OWN):
+            found = msg
+    return found
+
+
+def update_outcome(msg, alive=False):
+    """업데이트 결과 줄 → (머리줄 알림 글, 빨간색?) 또는 None. 실패·되돌림이면 「업데이트 실패: …」.
+    alive: 「업데이트」를 누른 위젯이 아직 살아 있음(설치가 위젯을 못 껐음 — 새 판은 다시 켜야 보임)"""
+    if not msg:
+        return None
+    if "업데이트 실패" in msg:
+        return msg[msg.index("업데이트 실패"):][:200], True
+    if "이미 설치·업데이트 중" in msg:
+        return ("업데이트 실패: " + msg)[:200], True
+    if "업데이트(메뉴): 버전" in msg:
+        rest = msg.split("업데이트(메뉴): ", 1)[1]
+        if any(k in rest for k in UPDATE_BAD):
+            return ("업데이트 실패: " + rest)[:200], True
+        return ("업데이트했어요: " + rest + (" — 다시 켜면 새 버전이에요" if alive else ""))[:200], False
+    return None
+
+
+_K32 = None
+
+
+def _k32():
+    """프로세스 핸들을 다룰 윈도우 함수(형은 한 번만 정한다. 따로 불러 다른 코드의 ctypes.windll 에 번지지 않게)"""
+    global _K32
+    if _K32 is None:
+        import ctypes
+        from ctypes import wintypes as W
+        k = ctypes.WinDLL("kernel32")
+        k.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        k.OpenProcess.restype = W.HANDLE
+        k.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        k.WaitForSingleObject.restype = W.DWORD
+        k.GetExitCodeProcess.argtypes = [W.HANDLE, ctypes.POINTER(W.DWORD)]
+        k.GetExitCodeProcess.restype = W.BOOL
+        k.CloseHandle.argtypes = [W.HANDLE]
+        k.CloseHandle.restype = W.BOOL
+        _K32 = (ctypes, W, k)
+    return _K32
+
+
+def open_process(pid):
+    """끝났는지 볼 수 있게 프로세스 핸들을 잡는다(띄운 직후 — pid 가 다른 프로세스에 다시 쓰이기 전에). 못 잡으면 None"""
+    if not WIN or not pid:
+        return None
+    try:
+        return _k32()[2].OpenProcess(0x00100000 | 0x1000, False, int(pid)) or None   # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+    except Exception:
+        return None
+
+
+def process_exit_code(h):
+    """핸들의 프로세스가 끝났으면 종료 코드, 아직 돌면(또는 모르면) None"""
+    ct, W, k = _k32()
+    if k.WaitForSingleObject(h, 0) != 0:          # WAIT_OBJECT_0 이 아니면 아직 돈다
+        return None
+    code = W.DWORD()
+    return code.value if k.GetExitCodeProcess(h, ct.byref(code)) else None
+
+
+def close_handle(h):
+    try:
+        _k32()[2].CloseHandle(h)
+    except Exception:
+        pass
+
+
+def app_version():
+    """설치 스크립트가 version.txt 에 적어 둔 버전 한 줄(예: 「2026-12-10 1a2b3c4」). 없으면 None"""
+    try:
+        with open(os.path.join(HERE, "version.txt"), "rb") as f:
+            raw = f.read(400)
+    except OSError:
+        return None
+    text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "replace").strip()
+    if not text:
+        return None
+    return text.splitlines()[0].strip()[:60] or None
+
+
+def user_notification_state():
+    """윈도우 알림 상태(SHQueryUserNotificationState): 5 = 보통(알림 받음), 2 = 전체 화면 앱(작업 표시줄이 없거나 답이 없어도 2),
+    3 = D3D 전체 화면, 4 = 발표 설정, 6 = 첫 로그인 뒤 조용한 시간(QUNS_QUIET_TIME), 7 = 스토어 앱, 1 = 화면 잠김 등. 모르면 0.
+    탐색기 작업 표시줄에 보내는 동기 메시지라 탐색기가 바쁘면 최대 7초 멈춘다 — 자주 부르지 말 것(전체 화면 확인은
+    fullscreen_app_beside 가 앞 창이 정말 모니터를 다 덮을 때만 부른다)"""
+    if not WIN:
+        return 0
+    try:
+        import ctypes
+        st = ctypes.c_int(0)
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(st)) == 0:
+            return st.value
+    except Exception:
+        pass
+    return 0
+
+
+def tray_promoted():
+    """(윈도우 11) 사용자가 클투두 알림 영역 아이콘을 ^ 밖(작업 표시줄)으로 꺼내 뒀는지. 레지스트리를 읽기만 한다."""
+    if not WIN:
+        return False
+    try:
+        import winreg
+        exe = os.path.normcase(os.path.abspath(sys.executable))
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\NotifyIconSettings") as root:
+            for i in range(500):
+                try:
+                    name = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                try:
+                    with winreg.OpenKey(root, name) as k:
+                        path = os.path.normcase(str(winreg.QueryValueEx(k, "ExecutablePath")[0]))
+                        if path != exe and not (path.startswith("{") and exe.endswith(path.split("}", 1)[-1])):
+                            continue
+                        try:
+                            if winreg.QueryValueEx(k, "UID")[0] != 1:
+                                continue
+                        except OSError:
+                            pass
+                        try:
+                            return winreg.QueryValueEx(k, "IsPromoted")[0] == 1
+                        except OSError:
+                            return False
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
 _log_on = True
 
 
+def rotate_log(path, limit):
+    """path 가 limit 바이트를 넘으면 path.1 로 이름을 바꾼다(앞 판 하나는 남김 — 지우면 원인 흔적이 같이 사라졌다).
+    다른 프로그램이 열고 있어 못 바꾸면 그대로 둔다(그래도 이어 쓴다). 바꿨으면 True"""
+    try:
+        if os.path.getsize(path) <= limit:
+            return False
+        os.replace(path, path + ".1")
+        return True
+    except OSError:
+        return False
+
+
 def dlog(msg):
-    """창 크기·모드 기록(맥 debug.log 와 같은 자리·같은 형식). 1MB 넘으면 지우고 새로. 시험 때는 안 씀."""
+    """창 크기·모드 기록(맥 debug.log 와 같은 자리·같은 형식). 1MB 넘으면 debug.log.1 로 넘기고 새로(윈도우만 — 맥은 지움).
+    시험 때는 안 씀."""
     if not _log_on:
         return
+    rotate_log(DEBUG_LOG, 1_000_000)
     try:
-        if os.path.exists(DEBUG_LOG) and os.path.getsize(DEBUG_LOG) > 1_000_000:
-            os.remove(DEBUG_LOG)
         with open(DEBUG_LOG, "a", encoding="utf-8") as f:
             f.write(dt.datetime.now().strftime("%m-%d %H:%M:%S.%f")[:-3] + " " + msg + "\n")
     except OSError:
@@ -207,31 +524,323 @@ def dlog_exc(where, etype, value, tb):
     dlog(f"오류({where}): " + "".join(traceback.format_exception(etype, value, tb)).rstrip())
 
 
-def keepalive():
+def install_log_hooks(where):
+    """잡히지 않은 오류(excepthook)와, ctypes 콜백처럼 파이썬이 「놓친」 오류(unraisablehook)를 debug.log 에 남긴다"""
+    sys.excepthook = lambda t, v, tb: dlog_exc(where, t, v, tb)
+
+    def unraisable(u):
+        try:
+            what = f"{u.err_msg or '놓친 오류'}: {u.object!r}"[:200]
+        except Exception:
+            what = "놓친 오류"
+        dlog_exc(f"{where} · {what}", u.exc_type, u.exc_value, u.exc_traceback)
+    sys.unraisablehook = unraisable
+
+
+# ---- 지킴이(--keepalive, 윈도우) 도우미
+EXIT_NAMES = {   # 윈도우 종료 코드는 16진수로 봐야 뜻을 찾을 수 있다
+    0xC0000005: "충돌·접근 위반", 0xC0000409: "충돌·버퍼 검사(fast fail)", 0xC00000FD: "충돌·스택 넘침",
+    0x40010004: "로그오프·종료로 끝남", 0xC000013A: "Ctrl+C·콘솔 닫힘", 0xFFFFFFFF: "강제 종료",
+    1: "파이썬 오류 또는 강제 종료", 3: "abort(파이썬 치명 오류)",
+}
+
+
+def exit_name(code):
+    """종료 코드를 「0xC0000005(충돌·접근 위반)」처럼"""
+    c = (code or 0) & 0xFFFFFFFF
+    return f"0x{c:08X}" + (f"({EXIT_NAMES[c]})" if c in EXIT_NAMES else "")
+
+
+def shutting_down():
+    """윈도우가 로그오프·종료·다시 시작하는 중이면 True(SM_SHUTTINGDOWN)"""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetSystemMetrics(0x2000))
+    except Exception:
+        return False
+
+
+def in_job():
+    """이 프로세스가 job 객체 안에 있는지. Claude 앱이 띄우면 앱의 job 안이라 앱이 업데이트로 꺼질 때 같이 꺼진다(12/8 원인)."""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes as W
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = W.HANDLE
+        k32.IsProcessInJob.argtypes = [W.HANDLE, W.HANDLE, ctypes.POINTER(W.BOOL)]
+        res = W.BOOL()
+        return bool(k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(res)) and res.value)
+    except Exception:
+        return False
+
+
+def spawn_outside_job(cmdline, cwd=None, hide=False):
+    """명령을 WMI(Win32_Process.Create)로 띄운다. 부모가 WmiPrvSE 라 Claude 앱 등의 job 밖에서 돈다
+    (job 안에서 띄우면 그 앱이 꺼질 때 같이 꺼지고, CREATE_BREAKAWAY_FROM_JOB 은 거부된다 — 12/10 확인).
+    환경 변수는 물려받지 않는다(시험용 CLTODO_* 도 안 넘어감). hide=True 면 콘솔 창을 숨긴다. 띄운 pid, 못 띄우면 None."""
+    import subprocess
+    ps = ("$a = @{CommandLine = $env:CL_CMD};"
+          "if ($env:CL_DIR) { $a.CurrentDirectory = $env:CL_DIR };"
+          "if ($env:CL_HIDE) { $a.ProcessStartupInformation = New-CimInstance -ClientOnly "
+          "-CimClass (Get-CimClass -ClassName Win32_ProcessStartup) -Property @{ShowWindow = [uint16]0} };"
+          "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $a;"
+          "if ($r.ReturnValue -eq 0) { $r.ProcessId } else { 'ReturnValue=' + $r.ReturnValue }")
+    env = dict(os.environ, CL_CMD=cmdline, CL_DIR=cwd or "", CL_HIDE="1" if hide else "")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], env=env,
+                             capture_output=True, text=True, errors="replace", timeout=60,
+                             creationflags=0x08000000)   # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError) as ex:
+        dlog(f"job 밖으로 띄우기 실패: {ex!r}")
+        return None
+    s = (out.stdout or "").strip()
+    if s.isdigit():
+        return int(s)
+    dlog(f"job 밖으로 띄우기 실패: {(s or (out.stderr or '').strip())[:300]}")
+    return None
+
+
+def widget_running():
+    """위젯이 이미 떠 있는지(하나만 실행 잠금 widget.lock 을 누가 잡고 있는지). 잠깐 잡아 보고 바로 놓는다."""
+    try:
+        fd = os.open(os.path.join(core.SUPPORT, "widget.lock"), os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if WIN:
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def open_stderr_log():
+    """위젯 stderr 를 받을 파일(200KB 넘으면 stderr.log.1 로 넘기고 새로 — 못 넘기면 비우고 새로).
+    (파일, 이번 판이 시작하는 자리). 못 열면 (None, 0)"""
+    try:
+        os.makedirs(core.SUPPORT, exist_ok=True)
+        rotate_log(STDERR_LOG, 200_000)
+        big = os.path.exists(STDERR_LOG) and os.path.getsize(STDERR_LOG) > 200_000
+        f = open(STDERR_LOG, "wb" if big else "ab")
+        f.write((dt.datetime.now().strftime("%m-%d %H:%M:%S") + " 지킴이가 위젯을 켬\n").encode("utf-8"))
+        f.flush()
+        return f, f.tell()
+    except OSError:
+        return None, 0
+
+
+def log_tail(path, start, n=6):
+    """path 의 start 바이트 뒤에서 마지막 n 줄(빈 줄 빼고)"""
+    try:
+        with open(path, "rb") as f:
+            pos = max(start, f.seek(0, os.SEEK_END) - 4000)
+            f.seek(pos)
+            raw = f.read()
+    except OSError:
+        return []
+    if pos > start:                     # 중간에서 잘랐으면 첫 줄(글자가 반쪽일 수 있음)은 버린다
+        raw = raw.split(b"\n", 1)[-1]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("mbcs" if WIN else "latin-1", "replace")
+    return [s.rstrip() for s in text.splitlines() if s.strip()][-n:]
+
+
+def crash_note(msg):
+    """crash.log 에 한 줄. faulthandler 는 처리된 예외에도 스택을 찍으므로, 지킴이의 「끝남」 줄 바로 앞 스택만 그 판의 원인이다."""
+    try:
+        with open(CRASH_LOG, "a", encoding="utf-8") as f:
+            f.write(dt.datetime.now().strftime("%m-%d %H:%M:%S") + " " + msg + "\n")
+    except OSError:
+        pass
+
+
+def rest_for(secs):
+    """secs 초 쉰다. 쉬는 동안이나 쉰 뒤에 윈도우가 꺼지기 시작했으면 False.
+    시간은 time.monotonic 으로 잰다(시계를 맞추거나 서머타임이 바뀌어도 쉬는 시간이 늘거나 줄지 않게)"""
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if shutting_down():
+            return False
+        time.sleep(max(0.05, min(1.0, end - time.monotonic())))
+    return not shutting_down()
+
+
+def persistent_env(name, reg=None):
+    """이름의 영구 환경 변수 값(HKCU\\Environment 가 먼저, 없으면 HKLM Session Manager\\Environment). REG_EXPAND_SZ 는 펼친다.
+    레지스트리는 읽기만 한다. 없으면 None. reg 는 시험용({이름: 값} — 주면 레지스트리 대신)"""
+    if reg is not None:
+        v = reg.get(name)
+        return None if v is None else str(v)
+    if not WIN:
+        return None
+    import winreg
+    places = ((winreg.HKEY_CURRENT_USER, r"Environment"),
+              (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+    for hive, sub in places:
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                v, kind = winreg.QueryValueEx(k, name)
+        except OSError:
+            continue
+        v = str(v)
+        if kind == winreg.REG_EXPAND_SZ:
+            v = expand_env(v)
+        return v
+    return None
+
+
+def expand_env(s):
+    """%변수% 를 펼친다(윈도우 ExpandEnvironmentStringsW, 안 되면 os.path.expandvars)"""
+    if WIN:
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(32768)
+            n = ctypes.windll.kernel32.ExpandEnvironmentStringsW(ctypes.c_wchar_p(s), buf, 32768)
+            if 0 < n <= 32768:
+                return buf.value
+        except Exception:
+            pass
+    return os.path.expandvars(s)
+
+
+def session_only_env(env=None, reg=None):
+    """CLTODO_* 가운데 영구 환경 변수(사용자·시스템)와 값이 다른 것(= 이 세션에서만 준 시험용 값)의 이름 목록.
+    WMI 로 job 밖에서 다시 띄우면 영구 값만 물려받으므로, 이런 값이 있으면 옮기면 안 된다(진짜 데이터로 켜질 수 있음)"""
+    env = os.environ if env is None else env
+    out = []
+    for name in sorted(env):
+        if not name.upper().startswith("CLTODO_"):
+            continue
+        keep = persistent_env(name, reg)
+        if keep is None or os.path.normcase(keep.strip()) != os.path.normcase(str(env[name]).strip()):
+            out.append(name)
+    return out
+
+
+def keepalive(cmd=None):
     """윈도우 자동 실행용 지킴이. 위젯을 자식으로 띄우고, 비정상으로 끝나면 다시 띄운다.
     맥 LaunchAgent 의 KeepAlive(SuccessfulExit=false)와 같은 규칙: 메뉴로 끄거나 이미 떠 있어서 끝나면(코드 0) 그대로 둔다.
-    계속 죽는 경우를 막으려고 5분 안에 5번 죽으면 그만 띄운다."""
+    계속 죽으면 포기하지 않고 쉬는 시간을 늘린다(5분 안에 5번 → 5분 쉼, 또 그러면 30분씩). 윈도우가 꺼지는 중이면 다시 안 켬.
+    기록: debug.log(「지킴이:」 줄) · crash.log(끝날 때마다 한 줄) · stderr.log(위젯이 stderr 로 낸 것).
+    cmd 는 시험용(위젯 대신 띄울 명령)."""
     import subprocess
+    install_log_hooks("지킴이")
     me = os.path.abspath(__file__)
-    deaths = []
-    while True:
-        started = time.time()
+    job = in_job()
+    dlog(f"지킴이: 시작 pid={os.getpid()} 부모={os.getppid()} job={'안' if job else '밖'}"
+         + (" (job 밖에서 다시 띄운 것)" if "--escaped" in sys.argv else ""))
+    if cmd is None and job and "--escaped" not in sys.argv:
+        # job 안(예: Claude 앱이 띄움)이면 그 앱이 업데이트로 꺼질 때 지킴이·위젯이 같이 꺼진다 → job 밖에서 한 번 다시 띄우고 끝.
+        # 이 세션에서만 준 CLTODO_* 가 있으면 안 옮긴다(WMI 로 띄우면 영구 환경 변수만 넘어가 진짜 데이터로 켜질 수 있음).
+        # 영구 환경 변수(사용자·시스템)로 정해 둔 같은 값은 그대로 넘어가므로 옮겨도 된다.
         try:
-            code = subprocess.Popen([sys.executable, me], cwd=HERE).wait()
+            only = session_only_env()
+        except Exception as ex:                 # 레지스트리를 못 읽음 → 안전하게 안 옮김
+            only = [f"확인 실패 {ex!r}"[:80]]
+        if only:
+            dlog(f"지킴이: 시험용 환경 변수({', '.join(only)})가 있어 job 밖으로 안 옮김 — Claude 앱 업데이트 때 같이 꺼질 수 있음")
+        else:
+            pid = spawn_outside_job(subprocess.list2cmdline([pythonw(), me, "--keepalive", "--escaped"]), HERE)
+            if pid:
+                dlog(f"지킴이: job 밖에서 다시 띄움(pid {pid}) → 이건 끝")
+                return 0
+            dlog("지킴이: job 밖으로 못 옮김 → 여기서 그대로 지킴")
+    cmd = cmd or [sys.executable, me]
+    deaths, stage, first = [], 0, True
+    while True:
+        if not first and widget_running():      # 쉬는 동안 다른 지킴이·사용자가 이미 켬
+            dlog("지킴이: 위젯이 이미 떠 있음 → 지킴이는 끝")
+            return 0
+        first = False
+        started = time.monotonic()               # 시계가 바뀌어도 돈 시간·5분 창이 틀어지지 않게(쉼 계산은 모두 monotonic)
+        err, start = open_stderr_log()
+        try:
+            p = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=err or subprocess.DEVNULL)
         except OSError as e:
             dlog(f"지킴이: 위젯을 못 띄움 ({e})")
             return 1
+        finally:
+            if err:
+                err.close()
+        code = p.wait()
+        ran = int(time.monotonic() - started)
+        crash_note(f"지킴이: pid {p.pid} 끝남 코드 {exit_name(code)} ({ran}초 돌았음)")
         if code == 0:
             dlog("지킴이: 위젯이 스스로 끝남(종료 메뉴·이미 떠 있음) → 다시 안 켬")
             return 0
-        now = time.time()
+        if shutting_down():
+            dlog(f"지킴이: 윈도우가 꺼지는 중(코드 {exit_name(code)}) → 다시 안 켬")
+            return 0
+        if ran >= 600:                          # 10분 넘게 잘 돌았으면 처음부터 다시 센다
+            deaths, stage = [], 0
+        now = time.monotonic()
         deaths = [t for t in deaths if now - t < 300] + [now]
-        dlog(f"지킴이: 위젯이 비정상 종료(코드 {code}, {int(now - started)}초 돌았음) → 3초 뒤 다시 켬 "
-             f"(5분 안에 {len(deaths)}번째)")
-        if len(deaths) >= 5:
-            dlog("지킴이: 5분 안에 5번 죽어서 그만 켬")
-            return 1
-        time.sleep(3)
+        if len(deaths) >= 5:                    # 계속 죽음 → 쉬는 시간을 늘린다(맥 launchd 처럼 포기하지는 않음)
+            rest, stage, deaths = (300 if stage == 0 else 1800), stage + 1, []
+            when = f"{rest // 60}분 쉬고 다시 켬 (5분 안에 5번 죽음)"
+        else:
+            rest, when = 3, f"3초 뒤 다시 켬 (5분 안에 {len(deaths)}번째)"
+        dlog(f"지킴이: 위젯이 비정상 종료(코드 {exit_name(code)}, {ran}초 돌았음) → {when}")
+        for line in log_tail(STDERR_LOG, start):
+            dlog("  stderr: " + line)
+        if not rest_for(rest):
+            dlog("지킴이: 쉬는 동안 윈도우가 꺼지기 시작 → 다시 안 켬")
+            return 0
+
+
+_MON = None
+
+
+def _mon_api():
+    """모니터 조회에 쓸 윈도우 함수(형은 한 번만 정한다)"""
+    global _MON
+    if _MON is None:
+        import ctypes
+        import types
+        from ctypes import wintypes as W
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT), ("rcWork", W.RECT), ("dwFlags", W.DWORD)]
+        u = ctypes.WinDLL("user32")          # 따로 불러 형 지정이 다른 코드(ctypes.windll)에 번지지 않게
+        u.MonitorFromRect.argtypes = [ctypes.POINTER(W.RECT), W.DWORD]
+        u.MonitorFromRect.restype = W.HMONITOR
+        u.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
+        u.MonitorFromWindow.restype = W.HMONITOR
+        u.GetMonitorInfoW.argtypes = [W.HMONITOR, ctypes.POINTER(MONITORINFO)]
+        u.GetMonitorInfoW.restype = W.BOOL
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = W.HWND
+        u.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, ctypes.c_int]
+        u.GetClassNameW.restype = ctypes.c_int
+        u.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+        u.GetWindowRect.restype = W.BOOL
+        u.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+        u.GetWindowThreadProcessId.restype = W.DWORD
+        _MON = types.SimpleNamespace(ct=ctypes, W=W, u=u, MI=MONITORINFO)
+    return _MON
+
+
+def _monitor_of(x, y, w, h, flag=2):
+    """창(x,y,w,h)이 가장 많이 걸친 모니터. flag 2 = 어디에도 없으면 가장 가까운 모니터, 0 = 없으면 None"""
+    m = _mon_api()
+    rect = m.W.RECT(int(x), int(y), int(x + max(w, 1)), int(y + max(h, 1)))
+    return m.u.MonitorFromRect(m.ct.byref(rect), flag)
 
 
 def on_some_screen(x, y, w, h):
@@ -239,12 +848,171 @@ def on_some_screen(x, y, w, h):
     if not WIN:
         return True
     try:
-        import ctypes
-        from ctypes import wintypes
-        rect = wintypes.RECT(x, y, x + max(w, 1), y + max(h, 1))
-        return bool(ctypes.windll.user32.MonitorFromRect(ctypes.byref(rect), 0))   # MONITOR_DEFAULTTONULL
+        return bool(_monitor_of(x, y, w, h, 0))          # MONITOR_DEFAULTTONULL
     except Exception:
         return True
+
+
+def monitor_work_area(x, y, w, h):
+    """(윈도우) 창(x,y,w,h)이 있는 모니터 — 어디에도 없으면 가장 가까운 모니터 — 의 작업 영역(작업 표시줄 뺀 곳) (L, T, R, B).
+    맥 panel.screen.visibleFrame 과 같은 구실. 못 구하면 None(그때는 주 화면 크기로)"""
+    if not WIN:
+        return None
+    try:
+        m = _mon_api()
+        mi = m.MI()
+        mi.cbSize = m.ct.sizeof(mi)
+        hm = _monitor_of(x, y, w, h)
+        if not hm or not m.u.GetMonitorInfoW(hm, m.ct.byref(mi)):
+            return None
+        r = mi.rcWork
+        return (r.left, r.top, r.right, r.bottom) if r.right > r.left and r.bottom > r.top else None
+    except Exception:
+        return None
+
+
+NOT_FULLSCREEN_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32769")   # 바탕 화면·작업 표시줄
+
+
+def _fg_info():
+    """(윈도우) 앞 창 정보 dict(hwnd, cls 클래스 이름, ours 우리 프로세스 창인지, rect 창 사각형, mon 모니터, mon_rect 그 모니터 전체).
+    앞 창이 없으면 None. 모두 이 프로세스 안에서 끝나는 호출이다(다른 프로그램에 메시지를 보내지 않음)"""
+    m = _mon_api()
+    fg = m.u.GetForegroundWindow()
+    if not fg:
+        return None
+    buf = m.ct.create_unicode_buffer(256)
+    m.u.GetClassNameW(fg, buf, 256)
+    pid = m.W.DWORD(0)
+    m.u.GetWindowThreadProcessId(fg, m.ct.byref(pid))
+    r = m.W.RECT()
+    rect = (r.left, r.top, r.right, r.bottom) if m.u.GetWindowRect(fg, m.ct.byref(r)) else None
+    hm = m.u.MonitorFromWindow(fg, 2)
+    mi = m.MI()
+    mi.cbSize = m.ct.sizeof(mi)
+    mr = None
+    if hm and m.u.GetMonitorInfoW(hm, m.ct.byref(mi)):
+        mr = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
+    return dict(hwnd=fg, cls=buf.value, ours=pid.value == os.getpid(), rect=rect, mon=hm, mon_rect=mr)
+
+
+def looks_fullscreen(info, pet_mon):
+    """(계산만) 앞 창(_fg_info)이 캐릭터 모니터(pet_mon)를 다 덮은 전체 화면 창으로 보이는지.
+    바탕 화면·작업 표시줄·우리 창이면 아님. 창 ∩ 모니터 == 모니터(창이 모니터 전체를 덮음)이고 같은 모니터일 때만 True"""
+    if not info or info.get("ours") or info.get("cls") in NOT_FULLSCREEN_CLASSES:
+        return False
+    r, mr = info.get("rect"), info.get("mon_rect")
+    if not r or not mr or not pet_mon or info.get("mon") != pet_mon or mr[2] <= mr[0] or mr[3] <= mr[1]:
+        return False
+    return r[0] <= mr[0] and r[1] <= mr[1] and r[2] >= mr[2] and r[3] >= mr[3]
+
+
+def fullscreen_app_beside(x, y, w, h):
+    """(윈도우) 창(x,y,w,h)과 같은 모니터에서 전체 화면 앱·게임이 앞 창이면 True. 모르면 None.
+    먼저 이 프로세스 안에서 앞 창이 정말 그 모니터를 다 덮는지 보고(looks_fullscreen), 그럴 때만 탐색기에 알림 상태(2·3)를 묻는다.
+    그래서 「작업 표시줄이 없거나 답이 없어서 2」·발표 설정·다른 모니터의 전체 화면으로는 멈추지 않고,
+    탐색기에 보내는 동기 메시지(최대 7초)도 전체 화면처럼 보이는 창이 앞에 있을 때만 간다"""
+    if not WIN:
+        return False
+    try:
+        info = _fg_info()
+        if info is None:
+            return None                                  # 앞 창이 잠깐 없음(창 바꾸는 중 등)
+        if not looks_fullscreen(info, _monitor_of(x, y, w, h)):
+            return False
+    except Exception:
+        return None
+    return user_notification_state() in (2, 3)
+
+
+def tip_place(mx, my, w, h, area, gx, gy, gup):
+    """설명 풍선 자리: 마우스 오른쪽 아래(gx, gy 만큼 떨어져). 모니터 작업 영역(area = L,T,R,B)을 넘으면
+    마우스 왼쪽·위로 뒤집고, 그래도 넘치면 안으로 맞춘다(맥 .help 는 시스템이 화면 안에 둔다)"""
+    L, T, R, B = area
+    x, y = mx + gx, my + gy
+    if x + w > R:
+        x = mx - w - gx
+    if y + h > B:
+        y = my - h - gup
+    return int(max(L, min(x, R - w))), int(max(T, min(y, B - h)))
+
+
+def reveal_y(cur, view, top, bot):
+    """목록 맨 위가 cur 이고 보이는 높이가 view 일 때, 칸 [top, bot] 이 보이도록 최소한으로 옮긴 새 맨 위.
+    이미 다 보이면 그대로, 위로 넘치면 위끝을 맞추고, 아래로 넘치면 아래끝을 맞춘다(칸이 view 보다 길면 위끝)"""
+    if top < cur:
+        return top
+    if bot > cur + view:
+        return min(top, bot - view)
+    return cur
+
+
+# ---- 한글 입력(IME). Tk 9 는 조합 중인 글자를 칸 내용에 넣지 않고(확정된 글자만 키 입력으로 넣음) 스스로 확정하지도 않는다.
+#      그래서 「우유 사기」의 「기」를 조합하는 채로 마우스로 저장을 누르면 「우유 사」로 저장됐다(12/10 점검).
+#      → 단추·다른 칸을 누를 때 먼저 확정한다(맥 입력 칸은 시스템이 알아서 한다).
+_IMM = None
+
+
+def _imm():
+    global _IMM
+    if _IMM is None:
+        import ctypes
+        from ctypes import wintypes as W
+        imm = ctypes.WinDLL("imm32")
+        imm.ImmGetContext.argtypes = [W.HWND]
+        imm.ImmGetContext.restype = W.HANDLE
+        imm.ImmReleaseContext.argtypes = [W.HWND, W.HANDLE]
+        imm.ImmReleaseContext.restype = W.BOOL
+        imm.ImmNotifyIME.argtypes = [W.HANDLE, W.DWORD, W.DWORD, W.DWORD]
+        imm.ImmNotifyIME.restype = W.BOOL
+        imm.ImmGetCompositionStringW.argtypes = [W.HANDLE, W.DWORD, W.LPVOID, W.DWORD]
+        imm.ImmGetCompositionStringW.restype = ctypes.c_long
+        _IMM = imm
+    return _IMM
+
+
+def focused_field(w):
+    """지금 키보드를 받는 글 쓰는 칸(Entry·Text). 없으면 None"""
+    try:
+        f = w.focus_get()
+    except (tk.TclError, KeyError):
+        return None
+    return f if isinstance(f, (tk.Entry, tk.Text)) else None
+
+
+def ime_composing(w):
+    """(윈도우) 칸 w 에 조합 중인(아직 확정 안 된) 글자가 있으면 True"""
+    if not WIN or w is None:
+        return False
+    try:
+        imm, hwnd = _imm(), w.winfo_id()
+        h = imm.ImmGetContext(hwnd)
+        if not h:
+            return False
+        try:
+            return imm.ImmGetCompositionStringW(h, 0x8, None, 0) > 0       # GCS_COMPSTR(바이트 수)
+        finally:
+            imm.ImmReleaseContext(hwnd, h)
+    except Exception:
+        return False
+
+
+def commit_ime(w):
+    """(윈도우) 칸 w 에서 조합 중인 글자를 확정한다. 확정된 글자는 IME 가 보내고 Tk 가 키 입력으로 그 칸에 넣는다(조금 뒤,
+    지금 처리 중인 이벤트 다음). 조합 중인 글자가 있었으면 True"""
+    if not ime_composing(w):
+        return False
+    try:
+        imm, hwnd = _imm(), w.winfo_id()
+        h = imm.ImmGetContext(hwnd)
+        if h:
+            try:
+                imm.ImmNotifyIME(h, 0x15, 0x1, 0)        # NI_COMPOSITIONSTR, CPS_COMPLETE
+            finally:
+                imm.ImmReleaseContext(hwnd, h)
+        return True
+    except Exception:
+        return False
 
 
 # ---- 작업 표시줄·알림 영역 (윈도우만) — 맥은 독에 안 뜨고 메뉴 막대에 할일 아이콘(+급한 일 수)만 있다.
@@ -329,8 +1097,30 @@ def write_ico(path, count, fg, sizes=(16, 20, 24, 32, 48)):
     for s, data in zip(sizes, images):
         out += struct.pack("<BBBBHHII", s % 256, s % 256, 0, 0, 1, 32, len(data), offset)
         offset += len(data)
-    with open(path, "wb") as f:
+    tmp = path + ".tmp"       # 다 쓴 뒤 한 번에 바꿔치기(쓰다 꺼져 반쪽 파일이 남으면 아이콘을 영영 못 읽는다)
+    with open(tmp, "wb") as f:
         f.write(out + b"".join(images))
+    for i in range(10):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:   # 탐색기가 막 읽는 중이면 잠깐 뒤 다시
+            if i == 9:
+                os.remove(tmp)
+                raise
+            time.sleep(0.05)
+
+
+def make_icon(path):
+    """--make-icon: 바로 가기(시작 메뉴·시작프로그램)용 앱 아이콘(.ico, 숫자 없음)을 쓴다. 창은 띄우지 않는다."""
+    try:
+        path = os.path.abspath(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_ico(path, 0, APP_ICON_FG, sizes=(16, 20, 24, 32, 40, 48, 64))
+        return 0
+    except Exception as ex:
+        print(f"아이콘을 못 만듦: {ex}", file=sys.stderr)
+        return 1
 
 
 def taskbar_light():
@@ -375,6 +1165,50 @@ def win_tool_window(root):
         pass
 
 
+def win_noactivate(w):
+    """(윈도우) 눌러도 앞 창이 되지 않는 창(WS_EX_NOACTIVATE) — 캐릭터 창용. 게임·문서 창이 비활성되지 않고,
+    Alt+F4 도 이 창으로 오지 않는다. Tk 가 보이기·숨기기 때 스타일을 다시 쓰므로 deiconify 뒤마다 다시 부른다."""
+    if not WIN:
+        return
+    try:
+        u = _win_api()
+        hwnd = u.GetParent(w.winfo_id()) or w.winfo_id()
+        u.SetWindowLongW(hwnd, -20, u.GetWindowLongW(hwnd, -20) | 0x08000000)     # GWL_EXSTYLE, WS_EX_NOACTIVATE
+    except Exception:
+        pass
+
+
+def win_foreground(w):
+    """(윈도우) Tk 창 w 를 앞 창으로. 방금 사용자가 누른 우리 창이라 윈도우가 허락한다(마지막 입력을 받은 프로세스).
+    눌러도 앞 창이 안 되는 캐릭터 창에서 메뉴를 띄우기 전에 부른다. 됐으면 True"""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes as W
+        u = ctypes.WinDLL("user32")          # 따로 불러 형 지정이 다른 코드(ctypes.windll)에 번지지 않게
+        u.GetParent.argtypes = [W.HWND]
+        u.GetParent.restype = W.HWND
+        u.SetForegroundWindow.argtypes = [W.HWND]
+        u.SetForegroundWindow.restype = W.BOOL
+        return bool(u.SetForegroundWindow(u.GetParent(w.winfo_id()) or w.winfo_id()))
+    except Exception:
+        return False
+
+
+def left_button_down():
+    """(윈도우) 마우스 왼쪽 버튼(왼손잡이 설정이면 바뀐 쪽)이 지금 눌려 있는지 — 커서가 창 밖에 있어도 안다. 모르면 False"""
+    if not WIN:
+        return False
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        return bool(u.GetAsyncKeyState(0x02 if u.GetSystemMetrics(23) else 0x01) & 0x8000)   # SM_SWAPBUTTON
+    except Exception:
+        return False
+
+
 def _win_api():
     import ctypes
     from ctypes import wintypes as W
@@ -415,68 +1249,164 @@ def win_exstyle(w):
         return ""
 
 
+# ---- 알림 영역 아이콘이 창 메시지를 받는 함수(WNDPROC)
+# ★ WNDPROC 안에서는 Tk/Tcl 을 절대 부르지 않는다(after·after_idle·event_generate·setvar 무엇이든).
+#   윈도우는 이 함수를 Tk 이벤트 처리 바깥(Tcl 스레드 상태가 빈 때)에서도 부르는데, 그때 Tk 를 부르면 파이썬이
+#   Py_FatalError(PyEval_RestoreThread)로 abort 한다 — 기록도 없이 위젯이 사라진다(12/10 확인: 아이콘 클릭 10번에 10번).
+#   그래서 할 일은 파이썬 목록(Tray.pending)에 넣기만 하고, Tk 쪽 Tray.poll()(80ms마다)이 꺼내서 처리한다.
+_TRAYS = {}        # 창 번호(hwnd) → Tray
+_TRAY_NS = None    # ctypes 준비물(한 번만 만든다). 썽크(proc)를 여기 붙잡아 둔다 — 사라지면 튕김
+
+
+def _tray_wndproc(hwnd, msg, wparam, lparam):
+    t = _TRAYS.get(hwnd)
+    try:
+        if t is not None:
+            if msg == Tray.WM_TRAY:
+                ev = lparam & 0xFFFF
+                if ev == 0x0201:                      # WM_LBUTTONDOWN
+                    t.dbl = False
+                elif ev == 0x0203:                    # WM_LBUTTONDBLCLK: 두 번 누르기 → 뒤따르는 UP 은 「보이기」만
+                    t.dbl = True
+                elif ev == 0x0202:                    # WM_LBUTTONUP → 숨기기·보이기
+                    t.pending.append("show" if t.dbl else "toggle")
+                    t.dbl = False
+                elif ev in (0x0205, 0x007B):          # WM_RBUTTONUP · WM_CONTEXTMENU → 메뉴
+                    if not t.pending or t.pending[-1] != "menu":
+                        t.pending.append("menu")
+                return 0
+            if msg == t.taskbar_created:              # 탐색기가 다시 켜짐 → 아이콘을 다시 단다
+                t.pending.append("readd")
+                return 0
+            if msg == 0x0010:                         # WM_CLOSE(/F 없는 taskkill 등): 이 창이 지워지면 아이콘이 먹통 → 무시
+                return 0
+    except Exception:
+        pass
+    return _TRAY_NS.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+def _tray_ns():
+    """알림 영역 아이콘에 쓸 윈도우 함수·구조체를 한 번만 준비하고, 창 클래스도 한 번만 등록한다"""
+    global _TRAY_NS
+    if _TRAY_NS is not None:
+        return _TRAY_NS
+    import ctypes
+    import types
+    from ctypes import wintypes as W
+    u, k32, sh = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.shell32
+    LRESULT = ctypes.c_ssize_t
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+
+    class WNDCLASSW(ctypes.Structure):
+        _fields_ = [("style", W.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", W.HINSTANCE), ("hIcon", W.HICON),
+                    ("hCursor", W.HANDLE), ("hbrBackground", W.HANDLE), ("lpszMenuName", W.LPCWSTR),
+                    ("lpszClassName", W.LPCWSTR)]
+
+    class NOTIFYICONDATAW(ctypes.Structure):
+        _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT), ("uFlags", W.UINT),
+                    ("uCallbackMessage", W.UINT), ("hIcon", W.HICON), ("szTip", W.WCHAR * 128),
+                    ("dwState", W.DWORD), ("dwStateMask", W.DWORD), ("szInfo", W.WCHAR * 256),
+                    ("uVersion", W.UINT), ("szInfoTitle", W.WCHAR * 64), ("dwInfoFlags", W.DWORD),
+                    ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", W.HICON)]
+    u.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+    u.DefWindowProcW.restype = LRESULT
+    u.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+    u.RegisterClassW.restype = W.ATOM
+    u.RegisterWindowMessageW.argtypes = [W.LPCWSTR]
+    u.RegisterWindowMessageW.restype = W.UINT
+    u.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
+    u.CreateWindowExW.restype = W.HWND
+    u.DestroyWindow.argtypes = [W.HWND]
+    u.ChangeWindowMessageFilterEx.argtypes = [W.HWND, W.UINT, W.DWORD, W.LPVOID]
+    u.LoadImageW.argtypes = [W.HINSTANCE, W.LPCWSTR, W.UINT, ctypes.c_int, ctypes.c_int, W.UINT]
+    u.LoadImageW.restype = W.HANDLE
+    u.CreatePopupMenu.restype = W.HMENU
+    u.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR]
+    u.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND, W.LPVOID]
+    u.DestroyMenu.argtypes = [W.HMENU]
+    u.DestroyIcon.argtypes = [W.HICON]
+    u.SetForegroundWindow.argtypes = [W.HWND]
+    u.GetCursorPos.argtypes = [ctypes.POINTER(W.POINT)]
+    u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+    sh.Shell_NotifyIconW.argtypes = [W.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    k32.GetModuleHandleW.argtypes = [W.LPCWSTR]
+    k32.GetModuleHandleW.restype = W.HMODULE
+    ns = types.SimpleNamespace(ct=ctypes, W=W, u=u, sh=sh, NID=NOTIFYICONDATAW, proc=WNDPROC(_tray_wndproc),
+                               hinst=k32.GetModuleHandleW(None))
+    wc = WNDCLASSW()
+    wc.lpfnWndProc = ns.proc
+    wc.hInstance = ns.hinst
+    wc.lpszClassName = "ClTodoTray"
+    u.RegisterClassW(ctypes.byref(wc))
+    _TRAY_NS = ns
+    return ns
+
+
 class Tray:
-    """알림 영역 아이콘(맥 메뉴 막대 아이콘과 같은 구실). 왼쪽 클릭 = 위젯 숨기기·보이기, 오른쪽 클릭 = 맥 메뉴 막대와 같은 메뉴.
-    윈도우 API(Shell_NotifyIcon)를 ctypes 로 직접 부른다 — 따로 깔 것 없음. 실패하면 조용히 빠진다(위젯은 그대로)."""
+    """알림 영역 아이콘(맥 메뉴 막대 아이콘과 같은 구실). 왼쪽 클릭 = 위젯 숨기기·보이기(두 번 누르면 늘 보이기),
+    오른쪽 클릭 = 맥 메뉴 막대와 같은 메뉴. 윈도우 API(Shell_NotifyIcon)를 ctypes 로 직접 부른다 — 따로 깔 것 없음.
+    아이콘 달기가 실패하면(로그인 직후 탐색기가 아직 준비 안 됨 등) 5·15·60초 뒤 다시 해 본다.
+    test=True(selftest): 아이콘은 진짜로 달지 않고 메뉴도 띄우지 않는다 — 창 메시지 → poll 흐름만 진짜로."""
     WM_TRAY = 0x8000 + 1
+    POLL_MS = 80
 
-    def __init__(self, app):
-        import ctypes
-        from ctypes import wintypes as W
-        self.app, self.ct, self.W = app, ctypes, W
-        self.count, self.light, self.icon = None, None, None
-        u, k32, sh = ctypes.windll.user32, ctypes.windll.kernel32, ctypes.windll.shell32
-        self.u, self.sh = u, sh
-        LRESULT = ctypes.c_ssize_t
-        self.WNDPROC = ctypes.WINFUNCTYPE(LRESULT, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
-
-        class WNDCLASSW(ctypes.Structure):
-            _fields_ = [("style", W.UINT), ("lpfnWndProc", self.WNDPROC), ("cbClsExtra", ctypes.c_int),
-                        ("cbWndExtra", ctypes.c_int), ("hInstance", W.HINSTANCE), ("hIcon", W.HICON),
-                        ("hCursor", W.HANDLE), ("hbrBackground", W.HANDLE), ("lpszMenuName", W.LPCWSTR),
-                        ("lpszClassName", W.LPCWSTR)]
-
-        class NOTIFYICONDATAW(ctypes.Structure):
-            _fields_ = [("cbSize", W.DWORD), ("hWnd", W.HWND), ("uID", W.UINT), ("uFlags", W.UINT),
-                        ("uCallbackMessage", W.UINT), ("hIcon", W.HICON), ("szTip", W.WCHAR * 128),
-                        ("dwState", W.DWORD), ("dwStateMask", W.DWORD), ("szInfo", W.WCHAR * 256),
-                        ("uVersion", W.UINT), ("szInfoTitle", W.WCHAR * 64), ("dwInfoFlags", W.DWORD),
-                        ("guidItem", ctypes.c_ubyte * 16), ("hBalloonIcon", W.HICON)]
-        self.NID = NOTIFYICONDATAW
-        u.DefWindowProcW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
-        u.DefWindowProcW.restype = LRESULT
-        u.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD, ctypes.c_int, ctypes.c_int,
-                                      ctypes.c_int, ctypes.c_int, W.HWND, W.HMENU, W.HINSTANCE, W.LPVOID]
-        u.CreateWindowExW.restype = W.HWND
-        u.LoadImageW.argtypes = [W.HINSTANCE, W.LPCWSTR, W.UINT, ctypes.c_int, ctypes.c_int, W.UINT]
-        u.LoadImageW.restype = W.HANDLE
-        u.CreatePopupMenu.restype = W.HMENU
-        u.AppendMenuW.argtypes = [W.HMENU, W.UINT, ctypes.c_size_t, W.LPCWSTR]
-        u.TrackPopupMenu.argtypes = [W.HMENU, W.UINT, ctypes.c_int, ctypes.c_int, ctypes.c_int, W.HWND, W.LPVOID]
-        u.DestroyMenu.argtypes = [W.HMENU]
-        u.DestroyIcon.argtypes = [W.HICON]
-        u.SetForegroundWindow.argtypes = [W.HWND]
-        u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
-        sh.Shell_NotifyIconW.argtypes = [W.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
-        k32.GetModuleHandleW.restype = W.HMODULE
-        self.taskbar_created = None                     # 창 만드는 도중에도 메시지가 와서 미리 둔다
-        self.proc = self.WNDPROC(self._wndproc)          # 붙잡아 둔다(사라지면 튕김)
-        hinst = k32.GetModuleHandleW(None)
-        wc = WNDCLASSW()
-        wc.lpfnWndProc = self.proc
-        wc.hInstance = hinst
-        wc.lpszClassName = "ClTodoTray"
-        u.RegisterClassW(ctypes.byref(wc))               # 이미 있으면 실패해도 괜찮다
-        self.hwnd = u.CreateWindowExW(0, "ClTodoTray", "클투두", 0, 0, 0, 0, 0, None, None, hinst, None)
+    def __init__(self, app, test=False):
+        ns = _tray_ns()
+        self.app, self.test = app, test
+        self.count = self.light = self.icon = None
+        self.tip = "클투두"
+        self.added = False
+        self.pending = []           # WNDPROC 가 넣고 poll() 이 꺼낸다(파이썬 목록만 — Tk 는 안 부른다)
+        self.dbl = False
+        self.alive = True
+        self.job = self.retry_job = None
+        self.fails = 0
+        self.last_menu = self.last_balloon = None    # 시험용 기록
+        self.taskbar_created = ns.u.RegisterWindowMessageW("TaskbarCreated")
+        self.hwnd = ns.u.CreateWindowExW(0, "ClTodoTray", "클투두", 0, 0, 0, 0, 0, None, None, ns.hinst, None)
         if not self.hwnd:
             raise OSError("트레이 창을 못 만듦")
-        self.taskbar_created = u.RegisterWindowMessageW("TaskbarCreated")   # 탐색기가 다시 켜지면 아이콘을 다시 단다
-        self.added = False
-        self.update(len(app.store.urgent()))
+        _TRAYS[self.hwnd] = self
+        try:
+            for m in (self.taskbar_created, self.WM_TRAY):   # 관리자 권한으로 떠도 탐색기 메시지를 받게(UIPI)
+                ns.u.ChangeWindowMessageFilterEx(self.hwnd, m, 1, None)    # MSGFLT_ALLOW
+            self.update(len(app.store.urgent()))
+            self.job = app.root.after(self.POLL_MS, self.poll)
+        except Exception:
+            self.remove()
+            raise
+
+    def poll(self):
+        """WNDPROC 가 넣어 둔 일을 Tk 쪽에서 처리한다. 무슨 일이 있어도 다시 예약한다."""
+        self.job = None
+        try:
+            while self.pending and self.alive:
+                what = self.pending.pop(0)
+                try:
+                    if what == "toggle":
+                        self.app.toggle_visible(tip=False)
+                    elif what == "show":
+                        self.app.show_widget()
+                    elif what == "menu":
+                        self.menu()
+                    elif what == "readd":
+                        self.added = False
+                        self.update(self.count or 0, force=True)
+                except Exception as ex:
+                    dlog_exc("알림 영역", type(ex), ex, ex.__traceback__)
+        finally:
+            if self.alive:
+                try:
+                    self.job = self.app.root.after(self.POLL_MS, self.poll)
+                except tk.TclError:
+                    pass
 
     def _nid(self):
-        n = self.NID()
-        n.cbSize = self.ct.sizeof(self.NID)
+        ns = _tray_ns()
+        n = ns.NID()
+        n.cbSize = ns.ct.sizeof(ns.NID)
         n.hWnd = self.hwnd
         n.uID = 1
         n.uFlags = 0x1 | 0x2 | 0x4                          # NIF_MESSAGE | NIF_ICON | NIF_TIP
@@ -485,104 +1415,148 @@ class Tray:
         n.szTip = self.tip
         return n
 
-    def update(self, count, force=False):
-        """급한 일 수가 바뀌면 아이콘(빨간 숫자)·설명을 바꾼다(맥 메뉴 막대 숫자)"""
-        light = taskbar_light()
-        if not force and count == self.count and light == self.light and self.added:
-            return
-        self.count, self.light = count, light
+    def _load_icon(self, count, light):
+        ns = _tray_ns()
         path = os.path.join(core.SUPPORT, f"tray-{min(count, 10)}-{'l' if light else 'd'}.ico")
         if not os.path.exists(path):
             os.makedirs(core.SUPPORT, exist_ok=True)
             write_ico(path, count, "#1f1f1f" if light else "#ffffff")
-        sz = self.u.GetSystemMetrics(49)                     # SM_CXSMICON(화면 배율 반영)
-        icon = self.u.LoadImageW(None, path, 1, sz, sz, 0x10)   # IMAGE_ICON, LR_LOADFROMFILE
-        old, self.icon = self.icon, icon
-        self.tip = f"클투두 — 오늘·밀림 {count}" if count else "클투두"
-        n = self._nid()
-        ok = self.sh.Shell_NotifyIconW(1 if self.added else 0, self.ct.byref(n))   # NIM_MODIFY / NIM_ADD
-        if not ok and self.added:                            # 탐색기가 다시 켜져 사라졌으면 다시 단다
-            ok = self.sh.Shell_NotifyIconW(0, self.ct.byref(n))
-        self.added = bool(ok) or self.added
-        if old:
-            self.u.DestroyIcon(old)
+        sz = ns.u.GetSystemMetrics(49)                         # SM_CXSMICON(화면 배율 반영)
+        icon = ns.u.LoadImageW(None, path, 1, sz, sz, 0x10)    # IMAGE_ICON, LR_LOADFROMFILE
+        if not icon:
+            try:
+                os.remove(path)                                # 깨진 파일이면 다음에 새로 만든다
+            except OSError:
+                pass
+            raise OSError(f"아이콘 파일을 못 읽음: {path}")
+        return icon
 
-    def _wndproc(self, hwnd, msg, wparam, lparam):
-        """창 메시지. 모르는 건 늘 DefWindowProc 로(창 만들 때 오는 WM_NCCREATE 를 0으로 돌려주면 창이 안 만들어진다)"""
+    def update(self, count, force=False):
+        """급한 일 수가 바뀌면 아이콘(빨간 숫자)·설명을 바꾼다(맥 메뉴 막대 숫자). 실패해도 위젯은 그대로 — 나중에 다시."""
+        light = taskbar_light()
+        if not force and count == self.count and light == self.light and (self.added or self.retry_job):
+            return
+        self.count, self.light = count, light
+        if self.test:
+            self.added = True
+            return
+        ns = _tray_ns()
         try:
-            if msg == self.WM_TRAY:
-                ev = lparam & 0xFFFF
-                if ev == 0x0202:                             # WM_LBUTTONUP → 숨기기·보이기
-                    self.app.root.after(0, self.app.toggle_visible)
-                elif ev in (0x0205, 0x007B):                 # WM_RBUTTONUP · WM_CONTEXTMENU → 메뉴
-                    self.app.root.after(0, self.menu)
-                return 0
-            if self.taskbar_created and msg == self.taskbar_created:
-                self.added = False
-                self.app.root.after(0, lambda: self.update(self.count or 0, force=True))
-                return 0
-        except Exception:
-            pass
-        return self.u.DefWindowProcW(hwnd, msg, wparam, lparam)
+            icon = self._load_icon(count, light)
+            old, self.icon = self.icon, icon
+            self.tip = f"클투두 — 오늘·밀림 {count}" if count else "클투두"
+            n = self._nid()
+            ok = ns.sh.Shell_NotifyIconW(1 if self.added else 0, ns.ct.byref(n))     # NIM_MODIFY / NIM_ADD
+            if not ok:   # 붙어 있던 게 사라졌으면 다시 달고, 「달기 실패」였는데 실제로는 붙어 있으면(시간 초과) 바꾸기로
+                ok = ns.sh.Shell_NotifyIconW(0 if self.added else 1, ns.ct.byref(n))
+            if old:
+                ns.u.DestroyIcon(old)
+            self.added = bool(ok)
+            if not ok:
+                raise OSError("Shell_NotifyIcon 실패")
+            self.fails = 0
+        except Exception as ex:
+            self.fails += 1
+            delay = (5, 15, 60)[min(self.fails, 3) - 1]
+            if self.fails <= 3 or self.fails % 30 == 0:
+                dlog(f"알림 영역 아이콘 달기 실패({self.fails}번째: {ex}) → {delay}초 뒤 다시")
+            if self.alive and not self.retry_job:
+                try:
+                    self.retry_job = self.app.root.after(delay * 1000, self._retry)
+                except tk.TclError:
+                    pass
+
+    def _retry(self):
+        self.retry_job = None
+        if self.alive and not self.added:
+            self.update(self.count or 0, force=True)
+
+    def balloon(self, title, text):
+        """알림 풍선(윈도우 10·11 은 알림 센터 알림). 포커스를 뺏지 않는다. 됐으면 True"""
+        if not self.added:
+            return False
+        if self.test:
+            self.last_balloon = (title, text)
+            return True
+        ns = _tray_ns()
+        n = self._nid()
+        n.uFlags = 0x10                                     # NIF_INFO
+        n.szInfoTitle = title[:63]
+        n.szInfo = text[:255]
+        n.dwInfoFlags = 0x1 | 0x10 | 0x80                   # NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME
+        return bool(ns.sh.Shell_NotifyIconW(1, ns.ct.byref(n)))   # NIM_MODIFY
+
+    def _entries(self):
+        """메뉴 항목: ⋯ 메뉴와 같은 목록(App.menu_entries) — 맨 위만 「위젯 숨기기/보이기」"""
+        return self.app.menu_entries(tray=True)
 
     def menu(self):
-        """맥 메뉴 막대 메뉴와 같은 항목·같은 순서(AppController.menuNeedsUpdate)"""
-        a, u, ct = self.app, self.u, self.ct
+        """오른쪽 클릭 메뉴. 만들다 실패해도(창이 부서졌거나 등) 「클투두 종료」가 든 최소 메뉴는 뜬다."""
+        try:
+            self._popup(self._entries())
+        except Exception as ex:
+            dlog_exc("알림 영역 메뉴", type(ex), ex, ex.__traceback__)
+            self._popup([("위젯 보이기", self.app.show_widget), None, ("클투두 종료", self.app.quit)])
+
+    def _popup(self, entries):
+        """항목 목록으로 윈도우 메뉴를 만들어 마우스 자리에 띄우고, 고른 것을 Tk 쪽에서 부른다.
+        항목: (글, 할 일[, 체크]) · (글, [하위 항목…]) · (글, None) = 흐린 글 · None = 구분선"""
+        ns = _tray_ns()
+        u, ct = ns.u, ns.ct
         items = {}
 
-        def add(h, label, fn, checked=False):
-            i = len(items) + 1
-            items[i] = fn
-            u.AppendMenuW(h, 0x8 if checked else 0, i, label)     # MF_CHECKED
+        def build(h, es):
+            for e in es:
+                if e is None:
+                    u.AppendMenuW(h, 0x800, 0, None)                  # MF_SEPARATOR
+                elif isinstance(e[1], list):
+                    sub = u.CreatePopupMenu()
+                    build(sub, e[1])
+                    u.AppendMenuW(h, 0x10, sub, e[0])                 # MF_POPUP(위 메뉴를 지울 때 같이 지워짐)
+                elif e[1] is None:
+                    u.AppendMenuW(h, 0x1, 0, e[0])                    # MF_GRAYED
+                else:
+                    items[len(items) + 1] = e[1]
+                    u.AppendMenuW(h, 0x8 if len(e) > 2 and e[2] else 0, len(items), e[0])   # MF_CHECKED
         m = u.CreatePopupMenu()
-        visible = a.win().state() != "withdrawn"
-        add(m, "위젯 숨기기" if visible else "위젯 보이기", a.toggle_visible)
-        comp = a.base == "compact" if a.mode in ("mini", "pet") else a.mode == "compact"
-        add(m, "펴기 (전체 보기)" if comp else "접기 (오늘·밀린 것만)",
-            lambda: a.set_mode("full" if (a.mode == "compact" or (a.mode == "mini" and a.base == "compact")) else "compact"))
-        add(m, "바 펴기" if a.mode == "mini" else "바로 줄이기 (맨 위 한 줄만)",
-            lambda: a.set_mode(a.base if a.mode == "mini" else "mini"))
-        add(m, "캐릭터 펴기 (전체 보기)" if a.mode == "pet" else "캐릭터로 줄이기 (가장 작게)",
-            lambda: a.set_mode("full" if a.mode == "pet" else "pet"))
-        fs = u.CreatePopupMenu()
-        for v in (0.9, 1.0, 1.15, 1.3, 1.5):
-            add(fs, f"{round(v * 100)}%", lambda v=v: a.set_scale(v), abs(v - a.s) < 0.01)
-        u.AppendMenuW(m, 0x10, fs, "글자 크기 (Ctrl+= Ctrl+- Ctrl+0)")     # MF_POPUP: 하위 메뉴
-        op = u.CreatePopupMenu()
-        cur = float(a.ui.get("opacity", 1.0))
-        for v in (1.0, 0.85, 0.7):
-            add(op, f"{round(v * 100)}%", lambda v=v: a.set_opacity(v), abs(v - cur) < 0.01)
-        u.AppendMenuW(m, 0x10, op, "투명도")
-        sm = u.CreatePopupMenu()
-        for v, label in (("round", "둥글게 (기본)"), ("square", "네모 (개발자 도구)")):
-            add(sm, label, lambda v=v: a.set_style(v), a.ui.get("style", "round") == v)
-        u.AppendMenuW(m, 0x10, sm, "모양")
-        add(m, "위치 처음으로", a.reset_position)
-        add(m, "데이터 파일 보기", a.open_folder)
-        u.AppendMenuW(m, 0x800, 0, None)                    # 구분선
-        add(m, "로그인 때 자동 실행", a.toggle_startup, startup_on())
-        u.AppendMenuW(m, 0x800, 0, None)
-        add(m, "클투두 종료", a.quit)
-        pt = self.W.POINT()
-        u.GetCursorPos(ct.byref(pt))
-        u.SetForegroundWindow(self.hwnd)                    # 이래야 메뉴 밖을 누르면 메뉴가 닫힌다(윈도우 규칙)
-        cmd = u.TrackPopupMenu(m, 0x100 | 0x2, pt.x, pt.y, 0, self.hwnd, None)   # TPM_RETURNCMD | TPM_RIGHTBUTTON
-        u.PostMessageW(self.hwnd, 0, 0, 0)
-        u.DestroyMenu(m)
+        cmd = 0
+        try:
+            build(m, entries)
+            if self.test:            # 시험: 만들어 보기만 하고 띄우지 않는다(띄우면 사람이 닫을 때까지 멈춤)
+                self.last_menu = [e[0] for e in entries if e]
+                return
+            pt = ns.W.POINT()
+            u.GetCursorPos(ct.byref(pt))
+            u.SetForegroundWindow(self.hwnd)                # 이래야 메뉴 밖을 누르면 메뉴가 닫힌다(윈도우 규칙)
+            cmd = u.TrackPopupMenu(m, 0x100 | 0x2, pt.x, pt.y, 0, self.hwnd, None)   # TPM_RETURNCMD | TPM_RIGHTBUTTON
+            u.PostMessageW(self.hwnd, 0, 0, 0)
+        finally:
+            u.DestroyMenu(m)
         if cmd in items:
-            a.root.after(0, items[cmd])
+            self.app.root.after(0, items[cmd])
 
     def remove(self):
+        """아이콘을 떼고 창을 지운다(끌 때). added 와 상관없이 늘 NIM_DELETE — 「실패」로 알았지만 실제로는 붙은 아이콘도 떼게"""
+        self.alive = False
+        for job in (self.job, self.retry_job):
+            if job:
+                try:
+                    self.app.root.after_cancel(job)
+                except Exception:
+                    pass
+        self.job = self.retry_job = None
         try:
-            if self.added:
-                self.sh.Shell_NotifyIconW(2, self.ct.byref(self._nid()))   # NIM_DELETE
-                self.added = False
+            ns = _tray_ns()
+            if not self.test:
+                ns.sh.Shell_NotifyIconW(2, ns.ct.byref(self._nid()))   # NIM_DELETE
             if self.icon:
-                self.u.DestroyIcon(self.icon)
-                self.icon = None
-            self.u.DestroyWindow(self.hwnd)
+                ns.u.DestroyIcon(self.icon)
+            _TRAYS.pop(self.hwnd, None)
+            ns.u.DestroyWindow(self.hwnd)
         except Exception:
             pass
+        self.added = False
+        self.icon = None
 
 
 class Tip:
@@ -618,23 +1592,43 @@ class Tip:
         self.tw = tw = tk.Toplevel(a.root)
         tw.overrideredirect(True)
         tw.attributes("-topmost", True)
-        tk.Label(tw, text=self.text, bg=c["section"], fg=c["fg"], font=a.font("small"), justify="left",
-                 padx=a.I(6), pady=a.I(3), relief="solid", bd=1).pack()
-        tw.geometry(f"+{x + a.I(10)}+{y + a.I(16)}")
+        lab = tk.Label(tw, text=self.text, bg=c["section"], fg=c["fg"], font=a.font("small"), justify="left",
+                       padx=a.I(6), pady=a.I(3), relief="solid", bd=1, wraplength=a.I(300))
+        lab.pack()
+        # 마우스 오른쪽 아래. 모니터 끝을 넘으면 왼쪽·위로 뒤집는다(예전엔 오른쪽 끝 단추 설명이 화면 밖으로 잘렸다).
+        # 크기는 라벨이 만들 때 바로 정한 값으로 잰다 — 창은 다음 틈(idle)에 그 자리에 처음 뜬다
+        nx, ny = tip_place(x, y, lab.winfo_reqwidth(), lab.winfo_reqheight(), a.work_area(x, y, 1, 1),
+                           a.I(10), a.I(16), a.I(6))
+        tw.geometry(f"+{nx}+{ny}")
+
+
+BROKEN = "데이터 파일 형식이 깨졌어요 — 고칠 때까지 저장하지 않아요"
 
 
 class Store:
-    """데이터 파일 읽기·쓰기. 쓰기는 늘 잠금 안에서 최신 파일을 다시 읽고 한 항목만 고친다."""
+    """데이터 파일 읽기·쓰기. 쓰기는 늘 잠금 안에서 최신 파일을 다시 읽고 한 항목만 고친다.
+    읽기·쓰기가 안 돼도 위젯은 죽지 않는다: 옛 내용을 그대로 보이고 이유는 머리줄 아래 알림(problem)으로(맥 Store 와 같은 규칙:
+    파일이 안 보이면 옛 내용 유지, 형식이 깨졌으면 저장 안 함, 저장 실패는 「저장 실패: …」)."""
+    LOCK_WAIT = 1.5      # 잠금은 이만큼만 기다린다(화면이 얼지 않게). 못 잡으면 「다시 눌러 주세요」
+    # 같은 파일을 잇달아 못 읽으면 다시 읽는 간격(초)을 늘린다: 처음 다섯 번은 1초(tick 마다), 그다음 2초·5초, 그 뒤로는 30초.
+    # 파일이 바뀌면(stamp) 바로 다시 읽는다. 예전엔 매초 다시 읽으며 매번 기록 한 줄 + 50ms 멈춤이 끝없이 이어졌다(12/10 검토)
+    RETRY_GAPS = (1, 1, 1, 1, 1, 2, 5)
+    RETRY_LATE = 30
+    FAIL_NOTICE_AFTER = 5    # 이만큼 잇달아 못 읽으면(약 5초) 머리줄 알림 — 한 번도 못 읽었으면 첫 실패부터
 
     def __init__(self):
         self.path = core.DATA
         self.data = {"categories": list(core.DEFAULT_CATS), "items": []}
-        self.problem = None
+        self.problem = None      # 머리줄 아래 빨간 알림(깨짐·연결 끊김·저장 실패). 다시 잘 읽으면 지운다
+        self.offline = False     # 데이터 위치(드라이브)에 닿지 않음 → tick 이 recover() 로 다시 해 본다
         self.stamp = None
-        if not os.path.exists(self.path):
-            with core.locked():
-                if not os.path.exists(self.path):
-                    core.save(self.data)
+        self.notify = lambda text: dlog(f"알림: {text}")   # 잠깐 알림(App 이 화면 알림으로 바꿔 끼운다)
+        self._fail_kind = None   # 읽기 실패 기억: 종류(오류 이름, 번호) · 잇달은 횟수 · 그때 파일 stamp · 다음에 다시 읽을 때(monotonic)
+        self._fail_same = 0
+        self._fail_run = 0
+        self._fail_stamp = None
+        self._next_try = 0.0
+        self._ensure_file()
         self.reload(force=True)
 
     def _stamp(self):
@@ -644,29 +1638,162 @@ class Store:
         except OSError:
             return None
 
-    def reload(self, force=False):
-        """바뀌었으면 다시 읽고 True"""
-        s = self._stamp()
-        if not force and s == self.stamp:
-            return False
-        self.stamp = s
-        try:
-            self.data = core.load()
-            if not isinstance(self.data.get("items"), list):
-                raise ValueError("items")
-            self.problem = None
-        except Exception:
-            self.problem = "데이터 파일 형식이 깨졌어요 — 고칠 때까지 저장하지 않아요"
+    def place_ok(self):
+        """데이터 폴더가 있는 드라이브에 닿는지. 구글 드라이브(G:)·네트워크 드라이브가 아직 안 붙었거나 USB 를 뺐으면 False"""
+        folder = os.path.dirname(os.path.abspath(self.path))
+        if os.path.isdir(folder):
+            return True
+        drive = os.path.splitdrive(folder)[0]
+        return not drive or os.path.isdir(drive + os.sep)
+
+    def _go_offline(self):
+        if not self.offline:
+            dlog(f"데이터 위치에 닿지 않음: {self.path}")
+        self.offline = True
+        self.problem = f"데이터 위치({os.path.dirname(self.path)})를 열 수 없어요 — 연결되면 다시 읽어요"
         return True
 
-    def mutate(self, fn):
-        if self.problem:
+    def _ensure_file(self):
+        """데이터 파일이 없으면 빈 파일을 만든다(처음 켤 때). 위치에 닿지 않으면 만들지 않고 알림만."""
+        if os.path.exists(self.path):
             return
-        with core.locked():
+        if not self.place_ok():
+            self._go_offline()
+            return
+        try:
+            with core.locked(timeout=self.LOCK_WAIT):
+                if not os.path.exists(self.path):
+                    core.save({"categories": list(core.DEFAULT_CATS), "items": []})
+        except core.Busy:
+            pass                                    # 다른 쪽이 지금 쓰는 중 → 곧 생긴다(tick 이 읽음)
+        except OSError as ex:
+            if not self.place_ok():
+                self._go_offline()
+            else:
+                self.problem = f"저장 실패: {ex}"
+                dlog(f"데이터 파일 만들기 실패: {ex!r}")
+
+    def reload(self, force=False):
+        """파일이 바뀌었으면 다시 읽는다. 화면을 다시 그릴 일이 생기면 True"""
+        s = self._stamp()
+        if s is None:
+            # 파일이 안 보임: 옛 내용을 그대로 둔다(맥과 같게 — 빈 목록으로 바꾸지 않는다).
+            # 드라이브째 안 보이면 알림을 띄우고, tick 이 recover() 로 다시 닿기를 기다린다.
+            if not self.offline and not self.place_ok():
+                return self._go_offline()
+            return False
+        if not force and s == self.stamp:
+            return False
+        if not force and self._fail_run and s == self._fail_stamp and time.monotonic() < self._next_try:
+            return False         # 같은 파일을 방금 못 읽었음 → 정한 간격까지 기다린다(파일이 바뀌면 바로 다시)
+        try:
+            if os.path.isdir(self.path):     # 「data」·CLTODO_DATA 에 폴더까지만 적음 — 열어 보지 않는다(윈도우는 50ms 멈춤)
+                raise IsADirectoryError(21, "파일이 아니라 폴더예요", self.path)
             d = core.load()
-            if fn(d) is not False:
-                core.save(d)
+            if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+                raise ValueError("items")
+        except OSError as ex:
+            # 못 읽음(다른 쪽이 쓰는 중·잡고 있음·드라이브가 막 빠짐): 옛 내용 그대로. stamp 를 안 바꿔 다음에 다시 읽는다
+            if not self.place_ok():
+                return self._go_offline()
+            return self._read_failed(s, ex)
+        except Exception:                            # JSON·글자가 깨짐(ValueError) 등
+            self._read_ok()
+            self.stamp = s
+            if self.problem != BROKEN:
+                dlog("데이터 파일 형식이 깨짐 → 고칠 때까지 저장 안 함")
+            self.problem = BROKEN
+            return True
+        self._read_ok()
+        self.stamp, self.data = s, d
+        self.problem, self.offline = None, False
+        return True
+
+    def _read_ok(self):
+        """읽기가 됐음 → 실패 기억을 지운다(알림은 부른 쪽이 지운다)"""
+        if self._fail_run:
+            dlog(f"다시 읽힘({self._fail_run}번 잇달아 못 읽은 뒤)")
+        self._fail_kind, self._fail_same, self._fail_run, self._fail_stamp, self._next_try = None, 0, 0, None, 0.0
+
+    def _read_failed(self, s, ex):
+        """다시 읽기가 OSError 로 실패. 같은 실패는 기록을 처음·10·100번째, 그 뒤 1000번째마다만 남기고(종류가 바뀌면 다시 처음),
+        다시 읽는 간격을 늘린다(RETRY_GAPS). 한 번도 못 읽었으면 첫 실패부터, 아니면 FAIL_NOTICE_AFTER 번 잇달아 못 읽으면
+        머리줄 알림 — 경로가 폴더면 고치는 법을 알린다. 다시 그릴 일이 생기면 True"""
+        kind = (type(ex).__name__, getattr(ex, "winerror", None) or ex.errno)
+        if kind != self._fail_kind:
+            self._fail_kind, self._fail_same = kind, 0
+        self._fail_same += 1
+        self._fail_run += 1
+        self._fail_stamp = s
+        n, run = self._fail_same, self._fail_run
+        gap = self.RETRY_GAPS[run - 1] if run <= len(self.RETRY_GAPS) else self.RETRY_LATE
+        self._next_try = time.monotonic() + gap - 0.25      # tick(1초)이 조금 일찍 와도 그 tick 에 읽게
+        if n == 1 or n in (10, 100) or n % 1000 == 0:
+            dlog(f"읽기 실패 {n}번째(같은 실패는 10·100번째, 그 뒤 1000번째마다만 적음 · 다음은 {gap}초 뒤): {ex!r}")
+        before = self.problem
+        if isinstance(ex, PermissionError):
+            why = "다른 프로그램이 파일을 잡고 있거나 권한이 없음"
+        else:
+            why_f = getattr(core, "_why", None)
+            why = why_f(ex) if why_f else (ex.strerror or str(ex))
+        if isinstance(ex, IsADirectoryError) or os.path.isdir(self.path):
+            self.problem = self.folder_problem()
+        elif self.stamp is None:
+            self.problem = f"데이터 파일을 읽지 못했어요({why}) — 다시 읽는 중이에요"
+        elif run >= self.FAIL_NOTICE_AFTER:
+            self.problem = f"데이터 파일을 지금 못 읽어요({why}) — 마지막으로 읽은 내용이에요"
+        return self.problem != before
+
+    def folder_problem(self):
+        """데이터 경로가 파일이 아니라 폴더일 때 알림(어디를 고치면 되는지까지)"""
+        if os.environ.get("CLTODO_DATA"):
+            fix = "CLTODO_DATA에 파일 이름(todos.json)까지 적어 주세요"
+        elif os.path.normcase(os.path.abspath(self.path)) == os.path.normcase(
+                os.path.abspath(os.path.join(core.SUPPORT, "todos.json"))):
+            fix = "그 자리의 폴더를 옮기거나 이름을 바꿔 주세요"
+        else:
+            fix = 'config.json "data"에 파일 이름(todos.json)까지 적어 주세요'
+        return f"데이터 위치가 폴더예요({self.path}) — {fix}"
+
+    def recover(self):
+        """(데이터 위치가 끊겼을 때 tick 이 몇 초마다) 다시 닿으면 파일을 (없으면 만들고) 다시 읽는다. 다시 그릴 일이 생기면 True"""
+        if not self.place_ok():
+            return False
+        before = self.problem
+        self._ensure_file()
+        return self.reload(force=True) or self.problem != before
+
+    def mutate(self, fn):
+        """잠그고 → 최신 파일을 다시 읽고 → fn 적용 → 바뀌었으면 원자적으로 쓴다(맥 mutate 와 같은 규칙).
+        저장했거나 바꿀 게 없었으면 True, 못 했으면 False — 이유는 알림으로(위젯은 죽지 않는다)."""
+        try:
+            with core.locked(timeout=self.LOCK_WAIT):
+                try:
+                    d = core.load()
+                    if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+                        raise ValueError("items")
+                except OSError:
+                    raise
+                except Exception:                    # 파일이 깨짐 → 고칠 때까지 저장하지 않는다
+                    self.problem = BROKEN
+                    return False
+                if fn(d) is not False:
+                    core.save(d)
+        except core.Busy:
+            self.notify("다른 곳에서 저장 중이에요 — 다시 눌러 주세요")
+            return False
+        except OSError as ex:
+            if not self.place_ok():
+                self._go_offline()
+            elif os.path.isdir(self.path):           # 「Permission denied」 대신 고치는 법을
+                self.problem = self.folder_problem()
+                dlog(f"저장 실패(경로가 폴더): {ex!r}")
+            else:
+                self.problem = f"저장 실패: {ex}"
+                dlog(f"저장 실패: {ex!r}")
+            return False
         self.reload(force=True)
+        return True
 
     @staticmethod
     def _find(d, iid):
@@ -685,23 +1812,23 @@ class Store:
                     if k == "status":
                         it["done_at"] = core.now_iso() if v == "done" else None
             return changed
-        self.mutate(f)
+        return self.mutate(f)
 
     def add(self, cat, title, due=None, memo="", status="todo"):
+        """새 항목. 저장했으면 id, 못 했으면 None"""
         iid = uuid.uuid4().hex[:6]
 
         def f(d):
             d["items"].append({"id": iid, "cat": cat, "title": title, "due": due, "status": status, "memo": memo,
                                "created": core.now_iso(), "done_at": core.now_iso() if status == "done" else None})
-        self.mutate(f)
-        return iid
+        return iid if self.mutate(f) else None
 
     def delete(self, iid):
         def f(d):
             n = len(d["items"])
             d["items"] = [i for i in d["items"] if i.get("id") != iid]
             return len(d["items"]) != n
-        self.mutate(f)
+        return self.mutate(f)
 
     # ---- 보기용
     @property
@@ -738,13 +1865,29 @@ class Store:
 
 class App:
     """화면. docs/DESIGN.md 의 값(SPEC·FONTS·COLORS)대로 캔버스에 직접 그린다 — 맥과 같은 모양·같은 여백."""
+    # 상태 기본값(__init__ 이 바꾸는 것도 있다 — App.__new__ 로 만든 시험용 앱도 그대로 돌게 클래스에 둔다)
+    _reveal = False          # 편집 칸을 막 열었음 → 다음 그리기에서 칸이 보이게 스크롤(draw_body)
+    _ed_span = None          # 그린 편집 칸의 (위, 아래) 캔버스 y(위아래 여백 포함)
+    _fake_popup = False      # 시험: 메뉴를 띄우지 않고 항목 글만 last_popup 에
+    last_popup = None
+    _update_pos = 0          # 「업데이트」를 누른 때의 debug.log 크기(그 뒤에 붙은 결과 줄만 본다)
+    _update_watch = None     # 띄운 get.ps1 지켜보기 dict(h 핸들, pid, pos, until·next = monotonic) — tick 이 2초마다
+    _boot_watch = None       # 켠 뒤 2분: 메뉴 「업데이트」로 다시 켜졌으면 설치가 남기는 결과 줄을 한 번 알린다
 
     def __init__(self, selftest=False, demo=False):
         global _log_on
         self.selftest = selftest
         self.demo = demo             # 시연(영상 찍기): 저장은 안 하지만 움직임은 진짜처럼
         _log_on = not selftest
-        self.store = Store()
+        self._notice = None          # 머리줄 아래 잠깐 알림 (글, 사라질 시각, 빨간색?) — flash()
+        self._update_state = None    # 메뉴 「업데이트」: None · "busy" · (pid, 핸들) · "fail"(다른 스레드가 남기고 tick 이 봄)
+        self._update_quiet = 0.0     # 띄운 뒤 이 시각까지는 다시 눌러도 또 띄우지 않는다(설치가 위젯을 껐다 켤 때까지)
+        if not (selftest or demo) and installed_copy():
+            self._boot_watch = dict(pos=debug_log_size(), until=time.monotonic() + 120, next=time.monotonic() + 3)
+        self._fake_popup = selftest  # 시험: 메뉴를 띄우지 않는다(띄우면 사람이 닫을 때까지 멈춤) — 항목 글만 last_popup 에
+        self._closing = False
+        self.store = Store()         # 데이터 위치가 없거나 잠겨 있어도 죽지 않는다(알림만)
+        self.store.notify = self.flash
         # base: 바·캐릭터에서 돌아갈 모드(full/compact). 맥은 접힘과 바가 따로라 바를 펴면 접힘으로 돌아간다
         self.ui = {"mode": "full", "base": "full", "scale": 1.0, "geometry": None, "collapsed": [],
                    "done_open": False, "opacity": 1.0}
@@ -773,6 +1916,9 @@ class App:
         self._actions = {}
         self._n_action = 0
         self._sy_target = None
+        self._sy_steps = 0
+        self._scrolling = False
+        self._pet_paused = False     # (윈도우) 같은 모니터에 전체 화면 앱·게임 → 캐릭터 움직임만 멈춤
         self._anim = None
         self._last_size = None
         self._last_w = None
@@ -803,7 +1949,7 @@ class App:
         self.full_h = max(r.winfo_height(), self.I(200))
         if self.mode == "pet":
             side = self.I(SPEC["pet"])
-            px, py = self.ui.get("pet_xy") or [r.winfo_x() + r.winfo_width() - side, r.winfo_y()]
+            px, py = self._pet_start(side)
             self.ui["pre_pet_w"] = self.ui.get("pre_pet_w") or r.winfo_width()
             self.set_geo(px, py, side, side)
 
@@ -827,10 +1973,17 @@ class App:
             cv.bind("<Motion>", self._motion)
             cv.bind("<Leave>", lambda e: self.tip.hide())
         self.cv.bind("<Configure>", self._on_canvas)
+        # 스크롤 막대 끌기: 한 번만 붙인다(예전엔 막대를 그릴 때마다 붙여 Tcl 명령이 쌓였다 — 12/10 점검)
+        self.cv.tag_bind("sb", "<B1-Motion>", self._sb_drag)
+        self.cv.tag_bind("sb", "<Button-1>", self._sb_press)
         self.tip = Tip(self)
         r.bind_all("<MouseWheel>", self._wheel)
         r.bind_all("<Button-4>", lambda e: self._wheel(e, 120))
         r.bind_all("<Button-5>", lambda e: self._wheel(e, -120))
+        try:   # Tk 9(윈도우): 터치패드 두 손가락 스크롤은 <MouseWheel> 이 아니라 이 이벤트로 온다(Tk 8.6 에는 없는 이벤트)
+            r.bind_all("<TouchpadScroll>", self._touch)
+        except tk.TclError:
+            pass
         for key in ("<Control-equal>", "<Control-plus>", "<Control-KP_Add>"):
             r.bind(key, lambda e: self.step_scale(+1))
         for key in ("<Control-minus>", "<Control-KP_Subtract>"):
@@ -857,7 +2010,8 @@ class App:
         self.render()
         win_tool_window(r)
         r.after(1000, self.tick)
-        r.protocol("WM_DELETE_WINDOW", self.quit)
+        # 창 닫기 요청(Alt+F4·/F 없는 taskkill)은 끄지 않는다(윈도우) — 끄면 지킴이가 「사용자가 끔」으로 보고 다시 안 켠다
+        r.protocol("WM_DELETE_WINDOW", self._close_request if WIN else self.quit)
         dlog(f"켜짐 모드={self.mode} 창={r.winfo_width()}x{r.winfo_height()}+{r.winfo_x()}+{r.winfo_y()} "
              f"배율={self.s} DPI={self.k:.2f} 아이콘글꼴={self.iconfont}")
 
@@ -876,8 +2030,15 @@ class App:
     #      그 옛 값으로 다시 계산하면 방금 바꾼 크기를 되돌려 버린다(12/8 시험에서 잡힘:
     #      캐릭터에서 펼친 폭이 틀어짐, 전체↔바를 오가면 높이 600이 남음). → 바꾸라고 한 값을 직접 기억한다.
     def win(self):
-        """지금 보이는 창: 캐릭터 창이 떠 있으면 그 창, 아니면 목록 창"""
-        return self.petwin if self._pet_shown and self.petwin is not None else self.root
+        """지금 보이는 창: 캐릭터 창이 떠 있으면 그 창, 아니면 목록 창(캐릭터 창이 부서졌으면 목록 창)"""
+        pw = self.petwin
+        if self._pet_shown and pw is not None:
+            try:
+                if pw.winfo_exists():
+                    return pw
+            except tk.TclError:
+                pass
+        return self.root
 
     def geo(self):
         """[x, y, w, h] — 아직 적용 안 된 요청까지 반영한 지금 창"""
@@ -900,6 +2061,47 @@ class App:
     def _geo_settle(self, tok):
         if tok == self._geo_token:          # 마지막 요청 뒤 0.12초 → 적용됐다고 보고 실제 값을 쓴다
             self._geo_pending = None
+
+    # ---- 모니터: 주 화면(winfo_screenwidth)이 아니라 창이 있는 모니터의 작업 영역 기준(맥 panel.screen.visibleFrame).
+    #      예전엔 오른쪽 모니터에서 캐릭터를 펴면 주 모니터로 튀고, 화면 아래쪽에서 펴면 아래가 잘렸다(12/10 점검)
+    def work_area(self, x=None, y=None, w=1, h=1):
+        """창(기본: 지금 창)이 있는 모니터 — 어디에도 없으면 가장 가까운 모니터 — 의 작업 영역 (L, T, R, B).
+        윈도우가 아니거나 못 구하면 주 화면 전체"""
+        if x is None:
+            x, y, w, h = self.geo()
+        a = monitor_work_area(x, y, w, h)
+        if a:
+            return a
+        r = self.root
+        return 0, 0, r.winfo_screenwidth(), r.winfo_screenheight()
+
+    def _pet_start(self, side):
+        """캐릭터로 켤 때 자리: 기억한 자리(pet_xy). 어느 화면에도 없으면(모니터를 뺐음) 목록 창 오른쪽 위"""
+        r = self.root
+        fallback = (r.winfo_x() + r.winfo_width() - side, r.winfo_y())
+        try:
+            px, py = (int(v) for v in self.ui.get("pet_xy"))
+        except (TypeError, ValueError):
+            return fallback
+        if not on_some_screen(px, py, side, side):
+            dlog(f"기억한 캐릭터 자리가 어느 화면에도 없음({px},{py}) → 목록 창 오른쪽 위로")
+            return fallback
+        return px, py
+
+    def ensure_on_screen(self):
+        """(윈도우) 창이 어느 모니터에도 없으면(모니터를 뺌·해상도 바뀜) 가장 가까운 모니터 작업 영역 안으로 옮긴다.
+        캐릭터는 펴지 않고 그대로 옮긴다. 움직이는 중·끌어 크기 바꾸는 중에는 두고 다음에. 옮겼으면 True"""
+        if not WIN or self._anim or getattr(self, "_rs", None):
+            return False
+        x, y, w, h = self.geo()
+        if w < 2 or h < 2 or on_some_screen(x, y, w, h):
+            return False
+        L, T, R, B = self.work_area(x, y, w, h)
+        nx, ny = max(L, min(x, R - w)), max(T, min(y, B - h))
+        dlog(f"창이 어느 화면에도 없음({x},{y} {w}x{h}) → 가까운 화면 안({nx},{ny})으로")
+        self.set_geo(nx, ny)
+        self._remember()
+        return True
 
     def font(self, name, strike=False):
         size, weight = FONTS[name]
@@ -994,7 +2196,11 @@ class App:
     def _rclick(self, e):
         a = self._hit(e)
         if a and a.get("right"):
-            a["right"](e)
+            a["right"](e)                    # 항목 줄 → 항목 메뉴(그대로)
+        elif WIN and e.widget is self.hc:
+            # (윈도우만) 머리줄(전체·접힘)·바 어디든 오른쪽 클릭 = ⋯ 메뉴(맥은 메뉴 막대 아이콘이 그 구실)
+            self.tip.hide()
+            self.menu(e.x_root, e.y_root)
 
     def _dclick(self, e):
         a = self._hit(e)
@@ -1132,20 +2338,21 @@ class App:
         W = max(self.geo()[2] - 2, self.I(SPEC["min_w"]) - 2)
         hh = self.draw_header(W)
         mini = self.mode == "mini"
-        # 쌓는 순서: 머리줄 · (문제 알림) · 선 · 본문 — 모드가 바뀔 때만 다시 쌓는다
-        want = ("p" if self.store.problem else "") + ("" if mini else "b")
+        # 쌓는 순서: 머리줄 · (알림) · 선 · 본문 — 바뀔 때만 다시 쌓는다
+        ban = self.banner()
+        want = ("p" if ban else "") + ("" if mini else "b")
         if getattr(self, "_stack", None) != want:
             for w in (self.problem, self.div, self.cv):
                 w.pack_forget()
-            if self.store.problem:
+            if ban:
                 self.problem.pack(fill="x", padx=self.I(14), pady=(0, self.I(5)))
             if not mini:
                 self.div.pack(fill="x")
                 self.cv.pack(fill="both", expand=True)
             self._stack = want
-        if self.store.problem:
-            self.problem.configure(text=self.store.problem, bg=self.c["bg"], fg=self.c["red"],
-                                   font=self.font("smallBold"))
+        if ban:   # 긴 알림(데이터 위치 경로 등)은 창 폭에서 줄을 바꾼다
+            self.problem.configure(text=ban[0], bg=self.c["bg"], fg=self.c["red" if ban[1] else "blue"],
+                                   font=self.font("smallBold"), wraplength=max(self.I(80), W - 2 * self.I(14)))
         body_h = 0 if mini else self.draw_body(W)
         self.fit(hh, body_h)
         if self.tray:
@@ -1178,6 +2385,8 @@ class App:
             x -= iw + gap
 
         if mini:
+            if WIN:   # 바에도 맨 오른쪽 ⋯ — 전체 모드와 같은 자리라 − 단추가 모드를 바꿔도 안 옮겨 간다(맥은 메뉴 막대에 메뉴)
+                btn("ellipsis", self.menu, "메뉴 (글자 크기·투명도·자동 실행…)")
             btn("minus", lambda: self.set_mode("pet"), "더 줄이기 (캐릭터만)")
             btn("expand", lambda: self.set_mode(self.base), "바 펴기")
         else:
@@ -1220,6 +2429,7 @@ class App:
         y_view = cv.canvasy(0)
         if self.editor:
             self.editor.placed = False       # 이번에 다시 그려지면 True(안 그려지면 닫는다)
+        self._ed_span = None
         cv.delete("all")
         x0, x1 = self.P(S["body_px"]), W - self.P(S["body_px"])
         if self.mode == "compact":
@@ -1240,9 +2450,20 @@ class App:
         if self.editor and not self.editor.placed:
             self.editor.close()
             self.editor = None
+        reveal, self._reveal = self._reveal, False
         view = cv.winfo_height()
         if self.mode == "full" and view > 1:
-            cv.yview_moveto(max(0, min(y_view, total - view)) / max(total, 1))
+            self._scroll_to(max(0, min(y_view, total - view)))
+            if reveal and self.editor and self._ed_span:
+                # 막 연 편집 칸(＋ 새 항목·고치기)이 보이는 영역 밖이면 칸 전체(길면 위끝)가 보이게 최소한으로 스크롤.
+                # 예전엔 할일이 많으면 칸이 화면 밖에서 열려 쓰는 줄이 안 보였다(12/10 selftest 「안내 글」 실패)
+                cur = cv.canvasy(0)
+                ny = max(0, min(reveal_y(cur, view, *self._ed_span), int(total + 0.5) - view))
+                if ny != cur:
+                    self._sy_target = None                  # 굴러가던 휠 스크롤은 멈춘다
+                    self._scroll_to(ny)
+        elif reveal and self.mode == "full" and self.editor:
+            self._reveal = True                             # 캔버스 크기가 아직 안 정해짐 → 다음에 그릴 때
         self.draw_scrollbar()
         return total
 
@@ -1446,9 +2667,18 @@ class App:
         cv.create_window(x0 + pad, y + pad, window=ed.frame, anchor="nw", width=w)
         ed.placed = True
         cv.tag_lower(bg)
-        return y + 2 * pad + h + self.P(S["edit_py"])
+        end = y + 2 * pad + h + self.P(S["edit_py"])
+        self._ed_span = (y - self.P(S["edit_py"]), end)     # 칸 + 위아래 여백(막 열었을 때 보이게 스크롤하는 범위)
+        return end
 
     # ---- 스크롤(부드럽게) · 얇은 막대
+    SCROLL_MAX_STEPS = 60      # 부드러운 스크롤은 어떤 일이 있어도 이만큼(약 1초) 안에 끝난다
+    _SBX = dict(left=None, right=None, tip=None, drag=False, double=None)   # 막대를 눌러도 아래 항목이 안 눌리게
+
+    def _scroll_to(self, y):
+        """목록 맨 위를 y(px)로. Tk 는 스크롤 영역 높이를 정수로 반올림해 쓰므로 같은 수로 나눠야 딱 그 자리에 선다"""
+        self.cv.yview_moveto(y / max(1, int(self._total + 0.5)))
+
     def _wheel(self, e, delta=None):
         try:
             if e.widget.winfo_toplevel() is not self.root or self.mode != "full":
@@ -1463,25 +2693,52 @@ class App:
         cur = self.cv.canvasy(0)
         base = self._sy_target if self._sy_target is not None else cur
         step = self.P(SPEC["wheel_step"]) * (d / 120.0)
-        self._sy_target = max(0, min(total - view, base - step))
-        if not getattr(self, "_scrolling", False):
+        limit = max(0, int(total + 0.5) - view)            # Tk 가 실제로 갈 수 있는 맨 아래
+        self._sy_target = max(0, min(limit, base - step))
+        self._sy_steps = 0
+        if not self._scrolling:
             self._scrolling = True
             self._scroll_step()
 
+    def _touch(self, e):
+        """(Tk 9) 터치패드 두 손가락 스크롤: %D 에 가로(위 16비트)·세로(아래 16비트) 움직임이 같이 온다. 세로만 쓴다.
+        단위는 휠과 같다(120 = 한 칸) — 조금씩 자주 온다"""
+        try:
+            dy = int(e.delta) & 0xFFFF
+        except (TypeError, ValueError, AttributeError):
+            return
+        if dy >= 0x8000:
+            dy -= 0x10000
+        if dy:
+            self._wheel(e, delta=dy)
+
     def _scroll_step(self):
-        cur = self.cv.canvasy(0)
+        """남은 거리의 35%씩(적어도 1px) → 끝에서 느려짐(약 0.12초). 1.5px 안이면 그 자리에 딱 맞추고 끝.
+        더 못 가면(맨 끝·창이 줄어듦) 바로 끝, 전체 모드가 아니면 끝, 아무리 길어도 SCROLL_MAX_STEPS 번 안에 끝.
+        (예전엔 1px 남짓 남으면 35%가 0px 로 반올림돼 영영 돌았다 — 12/10 점검)"""
         tgt = self._sy_target
-        if tgt is None or abs(tgt - cur) < 1:
-            if tgt is not None:
-                self.cv.yview_moveto(tgt / max(self._total, 1))
+        done = True
+        try:
+            if tgt is not None and self.mode == "full":      # 다른 모드로 바뀌었으면 그냥 끝
+                cur = self.cv.canvasy(0)
+                gap = tgt - cur
+                self._sy_steps += 1
+                if abs(gap) < 1.5 or self._sy_steps > self.SCROLL_MAX_STEPS:
+                    self._scroll_to(tgt)
+                else:
+                    step = gap * 0.35
+                    if abs(step) < 1:
+                        step = math.copysign(1, gap)
+                    self._scroll_to(cur + step)
+                    done = self.cv.canvasy(0) == cur          # 움직이지 못함 → 끝
+            self.draw_scrollbar()
+        except tk.TclError:
+            done = True
+        if done:
             self._sy_target = None
             self._scrolling = False
-            self.draw_scrollbar()
-            return
-        nxt = cur + (tgt - cur) * 0.35          # 남은 거리의 35%씩 → 끝에서 느려짐(약 0.12초)
-        self.cv.yview_moveto(nxt / max(self._total, 1))
-        self.draw_scrollbar()
-        self.root.after(15, self._scroll_step)
+        else:
+            self.root.after(15, self._scroll_step)
 
     def draw_scrollbar(self):
         cv = self.cv
@@ -1495,37 +2752,39 @@ class App:
         x1 = cv.winfo_width() - self.EDGE - self.P(2)     # 오른쪽 가장자리 손잡이에 안 가리게
         h = max(self.P(24), view * view / total)
         y0 = top + (view - h) * (top / max(1, total - view))
-        tag = self.action(drag=False)
-        self.rrect(cv, x1 - w, y0, x1, y0 + h, w / 2, self.c["sb"], tags=("sb", tag))
-        cv.tag_bind("sb", "<B1-Motion>", self._sb_drag)
-        cv.tag_bind("sb", "<Button-1>", self._sb_press)
+        self._actions["sbx"] = self._SBX                  # 늘 같은 꼬리표(그릴 때마다 새로 만들면 쌓였다)
+        self.rrect(cv, x1 - w, y0, x1, y0 + h, w / 2, self.c["sb"], tags=("sb", "sbx"))
 
     def _sb_press(self, e):
+        self._sy_target = None                             # 부드럽게 가는 중이면 멈춘다(잡은 손이 이긴다)
         self._sb0 = (e.y, self.cv.canvasy(0))
 
     def _sb_drag(self, e):
-        y0, top0 = self._sb0
-        view, total = self.cv.winfo_height(), self._total
+        s0 = getattr(self, "_sb0", None)
+        view, total = self.cv.winfo_height(), getattr(self, "_total", 0)
+        if not s0 or total <= view:
+            return
+        y0, top0 = s0
         nt = top0 + (e.y - y0) * total / max(view, 1)
-        self.cv.yview_moveto(max(0, min(total - view, nt)) / total)
+        self._scroll_to(max(0, min(total - view, nt)))
         self.draw_scrollbar()
 
     # ---- 창 높이
     def fit(self, header_h=None, body_h=0):
         """접힘·바는 창 높이를 내용에 맞춘다(그린 값으로 바로 계산 — 맥처럼 재는 순서가 엇갈릴 일이 없다)"""
-        r = self.root
         if header_h is None:
             self.render()
             return
         if getattr(self, "_rs", None) or self._anim:   # 끄는 중·움직이는 중에는 건드리지 않는다
             return
-        extra = self.problem.winfo_reqheight() + self.I(5) if self.store.problem else 0
+        extra = self.problem.winfo_reqheight() + self.I(5) if self.banner() else 0
         if self.mode == "full":
             h = self.full_h
         elif self.mode == "mini":
             h = header_h + extra + 2
-        else:
-            h = min(header_h + 1 + extra + int(round(body_h)) + 2, int(r.winfo_screenheight() * 0.85))
+        else:   # 접힘: 창이 있는 모니터 작업 영역의 85%까지(맥 visibleFrame × 0.85)
+            L, T, R, B = self.work_area()
+            h = min(header_h + 1 + extra + int(round(body_h)) + 2, int((B - T) * 0.85))
         h = max(int(h), self.I(SPEC["mini_min_h"]))
         cur = self.geo()[3]
         if cur != h:
@@ -1533,14 +2792,21 @@ class App:
             self.set_geo(h=h)
 
     def place_default(self):
-        """화면 오른쪽 위(맥 「위치 처음으로」와 같게)"""
+        """창이 있는 모니터 작업 영역의 오른쪽 위(맥 「위치 처음으로」와 같게: 오른쪽 12).
+        윈도우는 위를 40px(화면 배율만큼) 띄운다 — 최대화한 다른 창의 닫기·최소화 단추를 가리지 않게(맥은 메뉴 막대 아래라 8)"""
         r = self.root
-        w = min(self.I(SPEC["default_w"]), r.winfo_screenwidth() - 24)
-        h = min(self.I(600), r.winfo_screenheight() - 80)
-        if hasattr(self, "_geo_token"):
-            self.set_geo(r.winfo_screenwidth() - w - self.I(12), self.I(8), w, h)
+        L, T, R, B = self.work_area()
+        top = int(round(40 * self.k)) if WIN else self.I(8)
+        w = min(self.I(SPEC["default_w"]), R - L - 24)
+        if WIN:   # 작업 영역 아래로 넘치지 않게
+            h = max(self.I(120), min(self.I(600), B - T - top - self.I(8)))
         else:
-            r.geometry(f"{w}x{h}+{r.winfo_screenwidth() - w - self.I(12)}+{self.I(8)}")
+            h = min(self.I(600), B - T - 80)
+        x, y = R - w - self.I(12), T + top
+        if hasattr(self, "_geo_token"):
+            self.set_geo(x, y, w, h)
+        else:
+            r.geometry(f"{w}x{h}+{x}+{y}")
 
     def _on_canvas(self, e):
         if self._last_w != e.width:          # 폭이 바뀌면 줄바꿈이 바뀌니 다시 그린다(잠깐 모아서)
@@ -1657,11 +2923,12 @@ class App:
     KEY = "#010203"   # 윈도우에서 투명하게 뚫을 색
 
     def set_mode(self, m):
-        r, old = self.root, self.mode
+        old = self.mode
         if m == old:
             return
         x, y, w, h = self.geo()
-        right = x + w / 2 > r.winfo_screenwidth() / 2     # 화면 오른쪽에 있으면 오른쪽 위를 붙잡고 줄이고 편다
+        L, T, R, B = self.work_area(x, y, w, h)
+        right = x + w / 2 > (L + R) / 2     # 모니터 오른쪽 반에 있으면 오른쪽 위를 붙잡고 줄이고 편다
         dlog(f"모드 바꿈 {old} → {m} 창={w}x{h}")
         self.close_editor()
         if m in ("full", "compact"):
@@ -1683,12 +2950,18 @@ class App:
             self.animate((x, y, w, h), (x + w - side if right else x, y, side, side), done=entered)
         elif old == "pet":                   # 캐릭터에서: 목록을 그리고 창을 부드럽게 편다
             nw = int(self.ui.get("pre_pet_w") or self.I(SPEC["default_w"]))
-            nw = max(nw, self.I(SPEC["min_w"]))
+            nw = min(max(nw, self.I(SPEC["min_w"])), R - L)
+            nh = self.full_h = min(self.full_h, B - T)     # 맥: 폭·높이는 작업 영역까지, 자리는 그 안으로
             nx = x + w - nw if right else x
-            nx = max(0, min(nx, r.winfo_screenwidth() - nw))
+            nx = max(L, min(nx, R - nw))
+            ny = max(T, min(y, B - nh))      # 화면 아래쪽에서 펴도 아래가 안 잘리게 · 같은 모니터에서
             self._last_w = None
             self.render()                    # 목록을 먼저 보이고(맥: 캐릭터 꾸밈을 먼저 걷음)
-            self.animate((x, y, w, h), (nx, y, nw, self.full_h), done=self.render)
+
+            def opened():
+                self.render()
+                self._remember()             # 펼친 자리를 기억(다음에 켤 때 그 자리)
+            self.animate((x, y, w, h), (nx, ny, nw, nh), done=opened)
         else:
             self.render()
         self.save_ui()
@@ -1730,19 +3003,24 @@ class App:
             return
         r = self.root
         self.ui["scale"] = v
-        if self.mode == "pet":
-            self.ui["pre_pet_w"] = int((self.ui.get("pre_pet_w") or self.geo()[2]) * v / old)
+        x, y, w, h = self.geo()
+        L, T, R, B = self.work_area(x, y, w, h)
+        right = x + w / 2 > (L + R) / 2     # 모니터 오른쪽 반이면 오른쪽 위 기준(맥과 같게)
+        if self.mode == "pet":   # 캐릭터 크기만 바뀐다. 펼칠 폭은 같은 비율로 기억
+            self.ui["pre_pet_w"] = int((self.ui.get("pre_pet_w") or w) * v / old)
             side = self.I(SPEC["pet"])
-            self.set_geo(w=side, h=side)
+            nx = max(L, min(x + w - side if right else x, R - side))     # 커져도 작업 영역 안에
+            self.set_geo(x=nx, y=max(T, min(y, B - side)), w=side, h=side)
             self.save_ui()
             self.render()
+            self._remember()
             return
-        x, _, w, _ = self.geo()
-        right = x + w / 2 > r.winfo_screenwidth() / 2
-        nw = max(self.I(SPEC["min_w"]), int(round(w * v / old)))
-        self.full_h = max(self.I(120), int(round(self.full_h * v / old)))
+        nw = min(max(self.I(SPEC["min_w"]), int(round(w * v / old))), R - L)    # 맥: 작업 영역 폭까지
+        self.full_h = min(max(self.I(120), int(round(self.full_h * v / old))), B - T)
         nx = x + w - nw if right else x
-        self.set_geo(x=nx, w=nw)
+        nx = max(L, min(nx, R - nw))
+        ny = max(T, min(y, B - self.full_h)) if self.mode == "full" else y     # 커져도 작업 영역 안에
+        self.set_geo(x=nx, y=ny, w=nw)
         self._last_w = None
         self.save_ui()
         r.update_idletasks()
@@ -1758,7 +3036,16 @@ class App:
         cv.bind("<Motion>", lambda e: self.tip.want(
             cv, "\n".join("· " + i.get("title", "") for i in self.store.urgent()) or "눌러서 펴기", e.x_root, e.y_root))
         cv.bind("<Leave>", lambda e: self.tip.hide())
+        cv.bind("<Button-3>", self._pet_rclick)
         return cv
+
+    def _pet_rclick(self, e):
+        """(윈도우만) 캐릭터 오른쪽 클릭 = ⋯ 메뉴(머리줄·바와 같은 메뉴). 왼쪽 버튼(누르면 펴기·끌어 옮기기)은 그대로.
+        캐릭터 창은 눌러도 앞 창이 안 되므로(NOACTIVATE) 메뉴를 띄우기 전에 앞 창으로 만든다(popup)"""
+        if not WIN:
+            return
+        self.tip.hide()
+        self.menu(e.x_root, e.y_root, owner=self.win())
 
     def show_pet(self, on):
         if PETWIN:
@@ -1804,6 +3091,9 @@ class App:
             pw.overrideredirect(True)
             pw.attributes("-topmost", True)
             pw.configure(bg=self.KEY)
+            # 닫기 요청(Alt+F4 등)이 와도 이 창만 부서지지 않게(그러면 숨은 목록 창만 남아 먹통) — 목록 창과 같은 처리
+            pw.protocol("WM_DELETE_WINDOW", self._close_request if WIN else self.quit)
+            pw.bind("<Destroy>", self._pet_destroyed)
             if WIN:
                 try:
                     pw.attributes("-transparentcolor", self.KEY)
@@ -1826,6 +3116,7 @@ class App:
             pw.attributes("-topmost", True)
             pw.update_idletasks()
             win_tool_window(pw)
+            win_noactivate(pw)                      # 눌러도 게임·문서 창을 비활성시키지 않게(Alt+F4 도 이 창으로 안 옴)
             win_color_key(pw, self.KEY, alpha)
             r.withdraw()
             self._pet_shown = True
@@ -1852,19 +3143,60 @@ class App:
         self.petwin.withdraw()
         dlog("캐릭터 창 숨김 → 목록 창")
 
+    def _pet_destroyed(self, e):
+        """캐릭터 창이 바깥 이유로 부서졌을 때: 다시 만들 수 있게 정리하고 다시 그린다(안 그러면 숨은 목록 창만 남아
+        화면에 아무것도 없고, 알림 영역 메뉴도 부서진 창을 만지다 먹통 — 12/10 점검)"""
+        if e.widget is not self.petwin:          # 안의 캔버스가 지워질 때도 불린다 — 창 자체일 때만
+            return
+        was = self._pet_shown
+        self.petwin = self.pet = None
+        self._pet_shown = False
+        if self._closing:
+            return
+        self._stop_pet()
+        dlog("캐릭터 창이 부서짐 → 다시 만듦")
+        if was and self.mode == "pet":
+            xy = self.ui.get("pet_xy")
+            if xy:
+                try:
+                    self.set_geo(x=int(xy[0]), y=int(xy[1]))
+                except (TypeError, ValueError, IndexError, tk.TclError):
+                    pass
+            self.root.after_idle(self.render)
+
     def _pet_down(self, e):
         self.tip.hide()
         self._pet_moved = False
+        self._pet_released = False
         self._px, self._py = e.x_root, e.y_root
         g = self.geo()
         self._pdx, self._pdy = e.x_root - g[0], e.y_root - g[1]
+        if WIN and self._pet_shown:
+            if getattr(self, "_pet_watch", None):
+                self.root.after_cancel(self._pet_watch)
+            self._pet_watch = self.root.after(16, self._pet_drag_watch)
 
     def _pet_move(self, e):
         if abs(e.x_root - self._px) + abs(e.y_root - self._py) > 4:
             self._pet_moved = True
             self.set_geo(x=e.x_root - self._pdx, y=e.y_root - self._pdy)
 
+    def _pet_drag_watch(self):
+        """(윈도우) 캐릭터 끌기 보조. 캐릭터 창은 눌러도 앞 창이 되지 않아서(WS_EX_NOACTIVATE) 빨리 끌어 커서가
+        캐릭터 밖(투명한 곳)으로 나가면 움직임·놓기 이벤트가 끊길 수 있다 → 버튼이 눌려 있는 동안은 커서 자리를 직접 읽어
+        따라가고, 캐릭터 밖에서 놓아 놓기 이벤트가 안 오면 놓은 것으로 마무리(위치 기억)한다. 이벤트가 잘 오면 같은 일을 한 번 더 할 뿐."""
+        self._pet_watch = None
+        if not self._pet_shown or self._pet_released:
+            return
+        if left_button_down():
+            x, y = self.root.winfo_pointerxy()
+            self._pet_move(type("E", (), {"x_root": x, "y_root": y})())
+            self._pet_watch = self.root.after(16, self._pet_drag_watch)
+        elif self._pet_moved:     # 놓였는데 놓기 이벤트가 아직 없음 → 조금 기다려도 안 오면 마무리(펼치기는 하지 않는다)
+            self._pet_watch = self.root.after(200, lambda: None if self._pet_released else self._pet_up(None))
+
     def _pet_up(self, e):
+        self._pet_released = True
         if self._pet_moved:
             g = self.geo()
             dlog(f"캐릭터 옮김 → {g[0]},{g[1]}")
@@ -1879,11 +3211,18 @@ class App:
         if not once and not cv.winfo_viewable():   # 숨겨 둔 동안은 그리지 않는다
             self._pet_job = self.root.after(250, self.draw_pet)
             return
+        if not once and self._pet_paused and getattr(self, "_pet_last", None):
+            # 전체 화면 앱·게임 중(같은 모니터): 멈춘 그림 그대로. 급한 일 수·모양·크기가 바뀔 때만 그 모습으로 다시 그린다
+            if self._pet_last[1] != (len(self.store.urgent()), self.square, cv.winfo_width()):
+                self.draw_pet(self._pet_last[0])
+            self._pet_job = self.root.after(500, self.draw_pet)
+            return
         t = time.time() if t is None else t
         cv.delete("all")
         side = max(cv.winfo_width(), 40)
         u = side / 76
         n = len(self.store.urgent())
+        self._pet_last = (t, (n, self.square, cv.winfo_width()))
         speed = 3.4 if n else 2.2
         hop = math.sin(t * speed)
         lift = max(0, hop) * 4.5 * u
@@ -1901,7 +3240,13 @@ class App:
             else:      # 둥글게: 맥 Buddy 와 같은 원호
                 cv.create_polygon(rr_points(x0, y0, x1, y1, rad), fill=fill, outline="")
         sw = (34 - lift / u * 1.6) * u
-        cv.create_oval(cx - sw / 2, ground - 2 * u, cx + sw / 2, ground + 3 * u, fill="#8a8f98", outline="")
+        # 그림자: 맥은 검정 18% 반투명. 투명색으로 뚫은 창은 반투명을 못 그려 회색 덩어리로 보였다(12/10 점검) →
+        # 검정 점을 4개에 1개만 찍는다(점 사이로 바탕이 비침). 타원은 점무늬가 안 먹어서(윈도우 Tk) 꼭짓점으로 그린다
+        pts = []
+        for i in range(24):
+            a_ = 2 * math.pi * i / 24
+            pts += [cx + sw / 2 * math.cos(a_), ground + 0.5 * u + 2.5 * u * math.sin(a_)]
+        cv.create_polygon(pts, fill="black", stipple="gray25", outline="")
         for i, dx in enumerate((-10, 10)):
             k = math.sin(t * speed + (math.pi if i else 0)) * 1.6 * u
             fy = ground - 8 * u - lift * 0.5 + k
@@ -1957,6 +3302,7 @@ class App:
         dlog(f"편집 칸 열림 {ctx}|{it['id']}")
         self.new_in = None
         self.editing = (ctx, it["id"])
+        self._reveal = True                  # 칸이 보이는 영역 밖이면 보이게(draw_body)
         self.render()
 
     def start_new(self, cat):
@@ -1966,6 +3312,7 @@ class App:
         self.ui["collapsed"] = sorted(col)
         self.editing = None
         self.new_in = cat
+        self._reveal = True                  # 칸이 보이는 영역 밖이면 보이게(draw_body)
         self.render()
 
     def close_editor(self, rerender=False):
@@ -1977,26 +3324,55 @@ class App:
         if rerender:
             self.render()
 
+    # ---- 메뉴: 메뉴마다 하나를 만들어 두고 열 때마다 비우고 다시 채운다(예전엔 열 때마다 새로 만들어 창 자원이 쌓였다 — 12/10)
+    def _menu(self, name):
+        """다시 쓰는 tk 메뉴(이름마다 하나)"""
+        m = getattr(self, name, None)
+        if m is None:
+            m = tk.Menu(self.root, tearoff=0)
+            setattr(self, name, m)
+        return m
+
+    def _fill_menu(self, m, entries):
+        """메뉴 m 을 비우고 항목으로 다시 채운다(비울 때 tkinter 가 항목 명령도 지운다). 하위 메뉴도 글마다 하나를 다시 쓴다.
+        항목: (글, 할 일[, 체크]) · (글, [하위 항목…]) · (글, None) = 흐린 글 · None = 구분선 (알림 영역 메뉴와 같은 꼴)"""
+        m.delete(0, "end")
+        subs = getattr(m, "_subs", None)
+        if subs is None:
+            subs = m._subs = {}
+        for e in entries:
+            if e is None:
+                m.add_separator()
+            elif isinstance(e[1], list):
+                sub = subs.get(e[0])
+                if sub is None:
+                    sub = subs[e[0]] = tk.Menu(m, tearoff=0)
+                self._fill_menu(sub, e[1])
+                m.add_cascade(label=e[0], menu=sub)
+            elif e[1] is None:
+                m.add_command(label=e[0], state="disabled")
+            else:
+                m.add_command(label=e[0] + ("  ✓" if len(e) > 2 and e[2] else ""), command=e[1])
+        return m
+
     def item_menu(self, e, it):
         """맥 오른쪽 클릭 메뉴와 같은 순서·같은 말"""
-        m = tk.Menu(self.root, tearoff=0)
-        m.add_command(label="할 일로", command=lambda: self.act(it, status="todo"))
-        m.add_command(label="하는 중으로", command=lambda: self.act(it, status="doing"))
-        m.add_command(label="답 기다림으로", command=lambda: self.act(it, status="waiting"))
-        m.add_separator()
         t = dt.date.today()
-        m.add_command(label="마감: 오늘", command=lambda: self.act(it, due=t.isoformat()))
-        m.add_command(label="마감: 내일", command=lambda: self.act(it, due=(t + dt.timedelta(days=1)).isoformat()))
-        m.add_command(label="마감 없애기", command=lambda: self.act(it, due=None))
-        m.add_separator()
-        m.add_command(label="안 끝난 걸로" if is_done(it) else "끝냄",
-                      command=lambda: self.act(it, status="todo" if is_done(it) else "done"))
-        m.add_command(label="고치기", command=lambda: self.start_edit(it.get("cat"), it))
-        m.add_command(label="제목 복사", command=lambda: self.copy(it.get("title", "")))
+        es = [("할 일로", lambda: self.act(it, status="todo")),
+              ("하는 중으로", lambda: self.act(it, status="doing")),
+              ("답 기다림으로", lambda: self.act(it, status="waiting")),
+              None,
+              ("마감: 오늘", lambda: self.act(it, due=t.isoformat())),
+              ("마감: 내일", lambda: self.act(it, due=(t + dt.timedelta(days=1)).isoformat())),
+              ("마감 없애기", lambda: self.act(it, due=None)),
+              None,
+              ("안 끝난 걸로" if is_done(it) else "끝냄", lambda: self.act(it, status="todo" if is_done(it) else "done")),
+              ("고치기", lambda: self.start_edit(it.get("cat"), it)),
+              ("제목 복사", lambda: self.copy(it.get("title", "")))]
         if it.get("memo"):
-            m.add_command(label="제목·메모 복사", command=lambda: self.copy(it.get("title", "") + "\n" + it["memo"]))
-        m.add_command(label="삭제", command=lambda: (self.store.delete(it["id"]), self.render()))
-        m.tk_popup(e.x_root, e.y_root)
+            es.append(("제목·메모 복사", lambda: self.copy(it.get("title", "") + "\n" + it["memo"])))
+        es.append(("삭제", lambda: (self.store.delete(it["id"]), self.render())))
+        self.popup(self._fill_menu(self._menu("_item_menu"), es), e.x_root, e.y_root)
 
     def copy(self, text):
         self.root.clipboard_clear()
@@ -2006,39 +3382,67 @@ class App:
         self.store.set_fields(it["id"], **kw)
         self.render()
 
-    def menu(self):
-        m = tk.Menu(self.root, tearoff=0)
-        if self.tray:   # 숨겨도 알림 영역 아이콘으로 다시 부를 수 있을 때만
-            m.add_command(label="위젯 숨기기 (알림 영역 아이콘으로 다시 보기)", command=self.toggle_visible)
-            m.add_separator()
-        m.add_command(label="접기 (오늘·밀린 것만)" if self.mode != "compact" else "펴기 (전체 보기)",
-                      command=lambda: self.set_mode("full" if self.mode == "compact" else "compact"))
-        m.add_command(label="바로 줄이기 (맨 위 한 줄만)", command=lambda: self.set_mode("mini"))
-        m.add_command(label="캐릭터로 줄이기 (가장 작게)", command=lambda: self.set_mode("pet"))
-        fs = tk.Menu(m, tearoff=0)
-        for v in (0.9, 1.0, 1.15, 1.3, 1.5):
-            fs.add_command(label=f"{round(v * 100)}%" + ("  ✓" if abs(v - self.s) < 0.01 else ""),
-                           command=lambda v=v: self.set_scale(v))
-        m.add_cascade(label="글자 크기 (Ctrl+= Ctrl+- Ctrl+0)", menu=fs)
-        op = tk.Menu(m, tearoff=0)
-        cur = float(self.ui.get("opacity", 1.0))
-        for v in (1.0, 0.85, 0.7):
-            op.add_command(label=f"{round(v * 100)}%" + ("  ✓" if abs(v - cur) < 0.01 else ""),
-                           command=lambda v=v: self.set_opacity(v))
-        m.add_cascade(label="투명도", menu=op)
-        st = tk.Menu(m, tearoff=0)
-        for v, label in (("round", "둥글게 (기본)"), ("square", "네모 (개발자 도구)")):
-            st.add_command(label=label + ("  ✓" if self.ui.get("style", "round") == v else ""),
-                           command=lambda v=v: self.set_style(v))
-        m.add_cascade(label="모양", menu=st)
-        m.add_command(label="위치 처음으로", command=self.reset_position)
-        m.add_command(label="데이터 파일 보기", command=self.open_folder)
+    def menu_entries(self, tray=False):
+        """⋯ 메뉴·알림 영역 메뉴 항목: 맥 메뉴 막대 메뉴와 같은 항목·같은 순서(AppController.menuNeedsUpdate).
+        tray=True: 알림 영역 메뉴(맨 위 「위젯 숨기기/보이기」)"""
+        a = self
+        comp = a.base == "compact" if a.mode in ("mini", "pet") else a.mode == "compact"
+        cur = float(a.ui.get("opacity", 1.0))
+        if tray:
+            visible = a.win().state() != "withdrawn"
+            es = [("위젯 숨기기" if visible else "위젯 보이기", lambda: a.toggle_visible(tip=False))]
+        elif a.tray and a.tray.added:   # 숨겨도 알림 영역 아이콘으로 다시 부를 수 있을 때만
+            es = [("위젯 숨기기 (알림 영역 아이콘으로 다시 보기)", a.toggle_visible), None]
+        else:
+            es = []
+        es += [("펴기 (전체 보기)" if comp else "접기 (오늘·밀린 것만)",
+                lambda: a.set_mode("full" if (a.mode == "compact" or (a.mode == "mini" and a.base == "compact"))
+                                   else "compact")),
+               ("바 펴기" if a.mode == "mini" else "바로 줄이기 (맨 위 한 줄만)",
+                lambda: a.set_mode(a.base if a.mode == "mini" else "mini")),
+               ("캐릭터 펴기 (전체 보기)" if a.mode == "pet" else "캐릭터로 줄이기 (가장 작게)",
+                lambda: a.set_mode("full" if a.mode == "pet" else "pet")),
+               ("글자 크기 (Ctrl+= Ctrl+- Ctrl+0)", [(f"{round(v * 100)}%", lambda v=v: a.set_scale(v), abs(v - a.s) < 0.01)
+                                                 for v in (0.9, 1.0, 1.15, 1.3, 1.5)]),
+               ("투명도", [(f"{round(v * 100)}%", lambda v=v: a.set_opacity(v), abs(v - cur) < 0.01)
+                        for v in (1.0, 0.85, 0.7)]),
+               ("모양", [(label, lambda v=v: a.set_style(v), a.ui.get("style", "round") == v)
+                       for v, label in (("round", "둥글게 (기본)"), ("square", "네모 (개발자 도구)"))]),
+               ("위치 처음으로", a.reset_position),
+               ("데이터 파일 보기", a.open_folder)]
         if WIN:
-            m.add_separator()
-            m.add_command(label="로그인 때 자동 실행" + ("  ✓" if startup_on() else ""), command=self.toggle_startup)
-        m.add_separator()
-        m.add_command(label="클투두 종료", command=self.quit)
-        m.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+            st = startup_state()       # 작업 관리자에서 꺼 둔 것도 그대로 보인다
+            es += [None, (startup_label(st), a.toggle_startup, st == "on")]
+            if update_script():
+                es.append(("업데이트", a.run_update))
+        es += [None, ("클투두 종료", a.quit)]
+        ver = app_version() if WIN else None
+        if ver:                        # 맨 아래 흐린 글: 설치된 판(엄마 PC 원격 확인용)
+            es += [None, (f"버전 {ver}", None)]
+        return es
+
+    def build_menu(self):
+        """⋯ 메뉴를 지금 상태로 채워 돌려준다(띄우지는 않음 — 시험용으로도 씀)"""
+        return self._fill_menu(self._menu("_main_menu"), self.menu_entries())
+
+    def menu(self, x=None, y=None, owner=None):
+        """⋯ 메뉴를 (x, y)(기본: 마우스 자리)에 띄운다. ⋯ 단추, (윈도우) 머리줄·바·캐릭터 오른쪽 클릭이 모두 이 메뉴"""
+        if x is None:
+            x, y = self.root.winfo_pointerx(), self.root.winfo_pointery()
+        self.popup(self.build_menu(), x, y, owner)
+
+    def popup(self, m, x, y, owner=None):
+        """메뉴 m 을 (x, y)에 띄운다(사람이 닫을 때까지 여기서 멈춤). owner: 눌러도 앞 창이 안 되는 창(캐릭터)에서 띄우면
+        먼저 그 창을 앞 창으로 — 그래야 메뉴 밖을 누르면 메뉴가 닫힌다(알림 영역 메뉴와 같은 윈도우 규칙).
+        시험(_fake_popup)에서는 띄우지 않고 항목 글만 last_popup 에 남긴다"""
+        if self._fake_popup:
+            end = m.index("end")
+            self.last_popup = [] if end is None else [m.entrycget(i, "label") for i in range(end + 1)
+                                                      if m.type(i) not in ("separator", "tearoff")]
+            return
+        if owner is not None:
+            win_foreground(owner)
+        m.tk_popup(int(x), int(y))
 
     def set_style(self, v):
         """모양: round(둥글게, 맥 기본) / square(네모 · 개발자 도구). 다음에 켤 때도 기억"""
@@ -2054,14 +3458,144 @@ class App:
         dlog("위치 처음으로")
         if self.mode == "pet":
             self.set_mode("full")
+            if self._anim:   # 펴는 움직임이 끝나며 기본 자리를 덮어쓰지 않게 멈추고 바로 기본 자리로
+                self.root.after_cancel(self._anim)
+                self._anim = None
         self.place_default()
         self.full_h = self.geo()[3]
         self.render()
         self._remember()
 
     def toggle_startup(self):
-        if not set_startup(not startup_on()):
-            dlog("자동 실행 바꾸기 실패")
+        want = startup_state() != "on"          # 꺼짐·작업 관리자에서 꺼짐 → 켬
+        if set_startup(want):
+            dlog(f"자동 실행 {'켬' if want else '끔'}")
+        else:
+            self.flash("자동 실행을 못 바꿨어요")
+            self.render()
+
+    UPDATING = "업데이트를 받는 중이에요…"
+
+    def run_update(self):
+        """메뉴 「업데이트」(윈도우만): get.ps1 -Update 를 job 밖(WMI)에서 창 없이 띄운다. 묻지 않고 바로.
+        get.ps1 이 새 판을 받아 설치 스크립트를 돌리고 위젯을 껐다가 다시 켠다 — 위젯의 자식이면 같이 꺼지므로 job 밖에서.
+        설치본(%APPDATA%\\ClTodo\\bin, 시험용 CLTODO_HOME·CLTODO_DATA 없음)에서만 — 메뉴에 안 보여도 한 번 더 확인한다
+        (저장소 사본·시험 인스턴스에서 돌면 진짜 설치본을 덮고 사용자의 위젯을 끈다).
+        띄운 get.ps1 은 tick 이 2초마다 지켜보다가(최대 10분) 끝나면 결과를 알린다(_watch_update)."""
+        ps1 = update_script()
+        if (not ps1 or not installed_copy() or self._update_state is not None or self._update_watch
+                or time.time() < self._update_quiet):
+            return                                 # 띄우는 중·결과를 아직 안 받음(tick 전)·지켜보는 중이면 또 띄우지 않는다
+        import subprocess
+        import threading
+        cmd = subprocess.list2cmdline(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                       "-File", ps1, "-Update"])
+        self._update_state = "busy"
+        self._update_pos = debug_log_size()        # 이 뒤에 get.ps1·install.ps1 이 붙이는 결과 줄만 본다
+        self._boot_watch = None                    # 결과는 이제 _watch_update 가 알린다(두 번 알리지 않게)
+        self.flash(self.UPDATING, secs=120, warn=False)
+        self.render()
+        dlog(f"업데이트 시작: {cmd}")
+
+        def work():   # 다른 스레드: Tk 는 부르지 않고 결과만 남긴다(tick 이 본다)
+            try:
+                pid = spawn_outside_job(cmd, HERE, hide=True)
+                # 끝났는지·종료 코드를 보려고 바로 핸들을 잡는다(pid 가 다른 프로세스에 다시 쓰이기 전에). 못 잡으면 debug.log 만 본다
+                self._update_state = (pid, open_process(pid)) if pid else "fail"
+            except Exception:                      # 「busy」로 굳어 다시 못 누르는 일이 없게
+                self._update_state = "fail"
+        threading.Thread(target=work, daemon=True).start()
+
+    def _update_tick(self):
+        """(tick 마다) 메뉴 「업데이트」 진행: 띄운 결과 받기 → 끝날 때까지 지켜보기 · 켠 뒤 결과 줄 보기. 다시 그릴 일이 생기면 True"""
+        changed = False
+        us = self._update_state
+        if us not in (None, "busy"):             # 「업데이트」를 띄운 결과(다른 스레드가 남김)
+            self._update_state = None
+            if us == "fail":
+                self.flash("업데이트를 못 띄웠어요 — 잠시 뒤 다시 해 주세요")
+                changed = True
+            else:
+                pid, h = us
+                dlog(f"업데이트 띄움 pid={pid}" + ("" if h else " (끝나는 것은 못 봄 — debug.log 결과 줄만 봄)"))
+                self._update_quiet = time.time() + 90   # 두 번 눌러 업데이트가 겹치지 않게
+                now = time.monotonic()
+                self._update_watch = dict(h=h, pid=pid, pos=self._update_pos, until=now + 600, next=now + 2)
+                if h and self._notice and self._notice[0] == self.UPDATING:
+                    self._notice = (self.UPDATING, time.time() + 600, False)   # 끝날 때까지 「받는 중」
+        if self._update_watch and time.monotonic() >= self._update_watch["next"]:
+            changed = self._watch_update() or changed
+        if self._boot_watch and time.monotonic() >= self._boot_watch["next"]:
+            changed = self._watch_boot() or changed
+        return changed
+
+    def _watch_update(self):
+        """(tick, 2초마다) 띄운 get.ps1 이 끝났으면 debug.log 에 새로 붙은 결과 줄로 알린다. 다시 그릴 일이 생기면 True.
+        설치가 잘 되면 install.ps1 이 이 위젯을 끄고 새 판을 켜므로, 여기까지 오는 것은 대개 실패·「위젯을 못 끔」뿐이다.
+        핸들이 없으면(프로세스를 못 잡음) 결과 줄이 생길 때까지만 본다. 둘 다 10분이 지나면 그만 본다."""
+        w = self._update_watch
+        now = time.monotonic()
+        w["next"] = now + 2
+        code = None
+        if w["h"]:
+            try:
+                code = process_exit_code(w["h"])
+            except Exception:
+                code = None
+            if code is None and now < w["until"]:
+                return False                                # 아직 도는 중
+        line = update_result_line(w["pos"])
+        if not w["h"] and line is None and now < w["until"]:
+            return False
+        self._update_watch = None
+        if w["h"]:
+            close_handle(w["h"])
+        self._update_quiet = 0.0
+        out = update_outcome(line, alive=True)
+        if out is None and code not in (None, 0):
+            out = (f"업데이트 실패: 알 수 없는 이유(코드 {code}) — update.log 를 봐 주세요", True)
+        why = f"끝남(코드 {code})" if code is not None else ("결과 줄이 생김" if line else "10분이 지나 그만 봄")
+        dlog(f"업데이트 지켜보기: pid {w['pid']} {why} · 결과 줄 {'있음' if line else '없음'}")
+        busy = bool(self._notice and self._notice[0] == self.UPDATING)
+        if busy:
+            self._notice = None
+        if out:
+            self.flash(out[0], secs=15, warn=out[1])
+        return busy or bool(out)
+
+    def _watch_boot(self):
+        """(tick, 켠 뒤 2분 동안 3초마다) 메뉴 「업데이트」로 다시 켜졌으면 install.ps1 이 끝에 남기는 결과 줄
+        (「업데이트(메뉴): 버전 a → b」, 켠 뒤 최대 30초쯤에 붙음)을 한 번 알린다 — 잘 됐으면 파랗게, 되돌림·문제면 빨갛게.
+        다시 그릴 일이 생기면 True"""
+        b = self._boot_watch
+        now = time.monotonic()
+        b["next"] = now + 3
+        line = update_result_line(b["pos"])
+        if line is None:
+            if now >= b["until"]:
+                self._boot_watch = None
+            return False
+        self._boot_watch = None
+        out = update_outcome(line)
+        if not out:
+            return False
+        self.flash(out[0], secs=15 if out[1] else 8, warn=out[1])
+        return True
+
+    def flash(self, text, secs=4.0, warn=True):
+        """머리줄 아래에 잠깐(secs 초) 보이는 알림. 데이터 쪽 알림(store.problem)보다 먼저 보인다. 그리기는 부른 쪽이 한다."""
+        self._notice = (text, time.time() + secs, warn)
+        dlog(f"알림: {text}")
+
+    def banner(self):
+        """머리줄 아래 알림 (글, 빨간색?) 또는 None — 잠깐 알림 → 데이터 쪽 알림 → 설정 파일 문제 순"""
+        n = self._notice
+        if n and time.time() < n[1]:
+            return n[0], n[2]
+        if self.store.problem:
+            return self.store.problem, True
+        cfg = getattr(core, "CONFIG_PROBLEM", None)   # config.json 을 못 읽어 기본 위치를 쓰는 중(todo.py 가 알려 줌)
+        return (cfg, True) if cfg else None
 
     def set_opacity(self, v):
         self.ui["opacity"] = v
@@ -2092,22 +3626,54 @@ class App:
             self._ticks = getattr(self, "_ticks", 0) + 1
             if self._ticks % 5 == 0 and system_dark() != self._dark:   # 윈도우 다크·라이트를 바꾸면 따라간다(맥과 같게)
                 self.apply_theme()
-            if os.path.exists(SHOW_FILE):            # 한 번 더 켜면 떠 있는 위젯을 앞으로(맥과 같게)
+            if self._ticks % 3 == 0:
+                self._check_fullscreen()
+            if self._ticks % 5 == 0 and self.win().state() != "withdrawn":
+                self.ensure_on_screen()              # 모니터를 빼서 창이 화면 밖에 남았으면 안으로
+            if os.path.exists(SHOW_FILE):            # 한 번 더 켜면(시작 메뉴 「클투두」 등) 떠 있는 위젯을 앞으로(맥과 같게)
                 try:
                     os.remove(SHOW_FILE)
                 except OSError:
                     pass
-                w_ = self.win()
-                w_.deiconify()
-                w_.lift()
-                w_.attributes("-topmost", True)
-                win_tool_window(w_)
-            if self.store.reload() or day_changed:
+                dlog("다시 켜기 신호 → 앞으로")
+                self.show_widget()
+            changed = day_changed
+            if self.store.offline:                   # 데이터 위치가 끊겨 있음 → 3초마다 다시 닿는지 본다
+                if self._ticks % 3 == 0:
+                    changed = self.store.recover() or changed
+            elif self.store.reload():
+                changed = True
+            if self._notice and time.time() >= self._notice[1]:   # 잠깐 알림이 끝남
+                self._notice = None
+                changed = True
+            changed = self._update_tick() or changed
+            if changed:
                 if self.editing and not any(i.get("id") == self.editing[1] for i in self.store.data["items"]):
                     self.close_editor()               # 고치던 항목이 바깥에서 지워짐
                 self.render()
         finally:
             self.root.after(1000, self.tick)
+
+    def _check_fullscreen(self):
+        """(윈도우) 캐릭터와 같은 모니터에서 전체 화면 앱·게임이 앞에 있으면 캐릭터 움직임만 멈춘다(그림은 그대로 —
+        창은 숨기지 않는다: 맥과 같게 늘 위). 다른 모니터·창 모드 게임이면 그대로 움직인다.
+        전체 화면 판정은 fullscreen_app_beside(앞 창이 그 모니터를 다 덮을 때만 탐색기에 물음). 캐릭터 창이 안 보이면 건너뛴다"""
+        if self.mode != "pet":
+            self._pet_paused = False
+            return
+        try:
+            hidden = (PETWIN and not self._pet_shown) or self.win().state() == "withdrawn"
+        except tk.TclError:
+            hidden = True
+        if hidden:                         # 캐릭터 창이 안 보임(숨김·바꾸는 중) → 확인하지 않는다(탐색기에 묻지도 않음)
+            return
+        x, y, w, h = self.geo()
+        on = fullscreen_app_beside(x, y, w, h)
+        if on is None:                     # 잠깐 모름(앞 창 바꾸는 중) → 그대로
+            return
+        if on != self._pet_paused:
+            self._pet_paused = on
+            dlog("전체 화면 앱·게임이 같은 모니터 → 캐릭터 움직임 멈춤" if on else "캐릭터 움직임 다시")
 
     def apply_theme(self):
         self._dark = system_dark()
@@ -2122,24 +3688,65 @@ class App:
             self.editor.restyle()
         self.render()
 
-    def toggle_visible(self):
-        """위젯 숨기기·보이기(맥 메뉴 막대 「위젯 숨기기/보이기」, 알림 영역 아이콘 왼쪽 클릭)"""
-        r = self.win()
-        if r.state() == "withdrawn":
-            r.deiconify()
-            r.lift()
-            r.attributes("-topmost", True)
-            win_tool_window(r)
-            if r is self.root:
-                self.round_corners(True)
-            dlog("위젯 보이기")
+    def toggle_visible(self, tip=True):
+        """위젯 숨기기·보이기(맥 메뉴 막대 「위젯 숨기기/보이기」, 알림 영역 아이콘 왼쪽 클릭).
+        tip=False: 알림 영역에서 누른 것(아이콘 자리를 이미 앎) — 「다시 여는 곳」 풍선을 띄우지 않는다"""
+        if self.win().state() == "withdrawn":
+            self.show_widget()
         else:
-            self.tip.hide()
-            r.withdraw()
-            dlog("위젯 숨기기")
+            self.hide_widget(tip)
+
+    def show_widget(self):
+        """숨긴 위젯을 다시 보이고 앞으로(알림 영역 아이콘·두 번 누르기·시작 메뉴로 다시 켜기)"""
+        r = self.win()
+        was_hidden = r.state() == "withdrawn"
+        self.ensure_on_screen()              # 숨긴 사이 모니터를 뺐으면 보이는 곳으로(캐릭터는 펴지 않고)
+        r.deiconify()
+        r.lift()
+        r.attributes("-topmost", True)
+        win_tool_window(r)
+        if r is self.root:
+            self.round_corners(True)
+        else:
+            win_noactivate(r)
+        if was_hidden:
+            dlog("위젯 보이기")
+
+    def hide_widget(self, tip=True):
+        self.tip.hide()
+        self.win().withdraw()
+        dlog("위젯 숨기기")
+        if tip:
+            self._hide_tip_once()
+
+    def _hide_tip_once(self):
+        """처음 숨길 때 한 번만, 다시 여는 곳을 알림 풍선으로 알려 준다(윈도우 11 은 새 아이콘을 ^ 안에 숨겨서 「꺼졌다」로 보이기 쉬움).
+        방해 금지·전체 화면·발표 중이면 다음에. 아이콘을 작업 표시줄에 꺼내 뒀으면 안 띄운다."""
+        t = self.tray
+        if self.selftest or not t or not t.added or self.ui.get("hide_tip_shown"):
+            return
+        if user_notification_state() != 5 or tray_promoted():      # 5 = 보통(알림 받는 상태)
+            return
+        text = "아이콘은 작업 표시줄 ^ 안에 있어요"
+        if os.path.exists(start_menu_link()):
+            text += " · 시작 메뉴 「클투두」로도 다시 열 수 있어요"
+        if t.balloon("위젯을 숨겼어요", text):
+            dlog("숨김 안내 풍선 띄움(한 번만)")
+            self.ui["hide_tip_shown"] = True
+            self.save_ui()
+
+    def _close_request(self):
+        """창 닫기 요청(Alt+F4·/F 없는 taskkill 등, 윈도우). 끄지 않는다 — 끄기는 메뉴 「클투두 종료」로만
+        (코드 0 으로 끝나면 지킴이가 「사용자가 끔」으로 보고 다시 안 켠다). 알림 영역 아이콘이 붙어 있으면 숨기고, 아니면 그대로 둔다."""
+        if self.tray and self.tray.added:
+            dlog("창 닫기 요청(Alt+F4 등) → 숨김")
+            self.hide_widget()
+        else:
+            dlog("창 닫기 요청(Alt+F4 등) → 무시(알림 영역 아이콘이 없어 숨기면 다시 부를 곳이 없음)")
 
     def quit(self):
         dlog("종료 메뉴로 끔")
+        self._closing = True
         self._remember()
         if self.tray:
             self.tray.remove()
@@ -2192,22 +3799,72 @@ class EditColors:
         self.seg_on = "#636366" if dark else "#ffffff"       # 상태 단추줄 고른 칸
         self.fg = c["fg"]
         self.memo = c["memo"]
+        self.hint = c["faint"]                               # 빈 칸 안내 글(맥 placeholder)
+
+
+def idle_call(widget, fn):
+    """밀린 이벤트를 다 처리한 다음(after_idle)에 fn — 그때 widget 이 없어졌으면 안 한다"""
+    def run():
+        try:
+            alive = widget.winfo_exists()
+        except tk.TclError:
+            alive = False
+        if alive:
+            fn()
+    widget.after_idle(run)
+
+
+def after_ime(widget, fn):
+    """누를 때: 조합 중인 한글을 먼저 확정하고, 확정된 글자가 칸에 들어간 다음에 fn(확정할 게 없으면 바로).
+    확정된 글자는 IME 메시지 → 키 입력으로 이벤트 줄 끝에 들어오고, after_idle 은 그것까지 다 처리한 뒤에 돈다"""
+    if commit_ime(focused_field(widget)):
+        idle_call(widget, fn)
+    else:
+        fn()
 
 
 class RoundButton(tk.Canvas):
-    """둥근 단추(맥 Button). kind: plain(회색) · primary(파랑 흰 글씨)"""
+    """둥근 단추(맥 Button). kind: plain(회색) · primary(파랑 흰 글씨).
+    누르면 조합 중인 한글을 먼저 확정하고, 단추 안에서 손을 떼면 할 일을 한다(윈도우 단추와 같게) — 누르는 순간 저장하면
+    마지막 글자(조합 중이던 「기」)가 빠졌다(12/10 점검). refresh: 할 일 직전에 부를 것(저장: 제목이 생겼는지 다시 봄).
+    PRESS=True 면 누르는 순간 한다(메뉴를 여는 단추)"""
+    PRESS = False
 
-    def __init__(self, parent, app, ec, text, cmd, kind="plain", pt_h=23, radius=6, padx=11):
+    def __init__(self, parent, app, ec, text, cmd, kind="plain", pt_h=23, radius=6, padx=11, refresh=None):
         self.app, self.ec, self.text, self.cmd, self.kind = app, ec, text, cmd, kind
+        self.refresh = refresh
         self.enabled = True
+        self._committed = False
         f = app.font("smallBold" if kind == "primary" else "small")
         self.f = f
         self.h = app.I(pt_h)
         self.w = int(f.measure(text) + 2 * app.P(padx))
         self.r = app.P(radius)
         super().__init__(parent, width=self.w, height=self.h, bg=ec.bg, highlightthickness=0, bd=0, cursor="hand2")
-        self.bind("<Button-1>", lambda e: self.enabled and self.cmd())
+        self.bind("<Button-1>", self._press)
+        self.bind("<ButtonRelease-1>", self._release)
         self.draw()
+
+    def _press(self, e):
+        if self.PRESS:
+            after_ime(self, lambda: self.enabled and self.cmd())
+        else:
+            self._committed = commit_ime(focused_field(self))
+
+    def _release(self, e):
+        if self.PRESS or not (0 <= e.x < self.winfo_width() and 0 <= e.y < self.winfo_height()):
+            return                           # 단추 밖에서 놓으면 안 누른 것
+
+        def run():
+            if self.refresh:
+                self.refresh()
+            if self.enabled:
+                self.cmd()
+        if self._committed:                  # 방금 확정한 글자가 칸에 다 들어간 뒤에
+            self._committed = False
+            idle_call(self, run)
+        else:
+            run()
 
     def set_enabled(self, on):
         if on != self.enabled:
@@ -2226,11 +3883,15 @@ class RoundButton(tk.Canvas):
 
 
 class RoundField(tk.Canvas):
-    """둥근 테두리 입력 칸(맥 TextField .roundedBorder). 안에 Entry 나 Text 를 담는다. 누르면 테두리가 파래진다."""
+    """둥근 테두리 입력 칸(맥 TextField .roundedBorder). 안에 Entry 나 Text 를 담는다. 누르면 테두리가 파래진다.
+    hint: 비었을 때 흐리게 보이는 안내 글(맥 placeholder). on_change: 내용이 바뀔 때마다(붙여넣기·되돌리기 포함) 부를 것.
+    오른쪽 클릭 = 잘라내기·복사·붙여넣기·모두 선택(여러 줄 칸은 실행 취소도) — 윈도우 입력 칸 기본 메뉴와 같게"""
+    HINT_X = 1    # 한 줄 칸(Entry) 글자가 시작하는 자리(테두리 0일 때 Tk 가 1px 띄운다). 여러 줄 칸(Text)은 0
 
-    def __init__(self, parent, app, ec, make, padx=6, pady=3, radius=5, h_pt=None):
+    def __init__(self, parent, app, ec, make, padx=6, pady=3, radius=5, h_pt=None, hint=None):
         """h_pt: 맥 실측 칸 높이(pt). 주면 글꼴 줄 간격과 상관없이 그 높이로 맞추고 글자를 가운데 둔다"""
         self.app, self.ec, self.h_pt = app, ec, h_pt
+        self.on_change = None
         self.px, self.py, self.r = app.I(padx), app.P(pady), app.P(radius)
         super().__init__(parent, bg=ec.bg, highlightthickness=0, bd=0, height=10)
         self.inner = make(self)
@@ -2238,11 +3899,144 @@ class RoundField(tk.Canvas):
                              insertbackground=ec.fg)
         self.win = self.create_window(self.px, self.py, window=self.inner, anchor="nw")
         self.focused = False
+        self.hint = None
         self.inner.bind("<FocusIn>", lambda e: self._focus(True), add="+")
         self.inner.bind("<FocusOut>", lambda e: self._focus(False), add="+")
+        self.inner.bind("<Button-1>", self._press_inner, add="+")
+        self.inner.bind("<Button-3>", self._context_menu)
         self.bind("<Configure>", lambda e: self.draw())
-        self.bind("<Button-1>", lambda e: self.inner.focus_set())
+        self.bind("<Button-1>", self._press_border)
+        self._trace = None
+        if isinstance(self.inner, tk.Text):     # 바뀜 알림: 여러 줄 칸은 <<Modified>>, 한 줄 칸은 연결 변수
+            self.inner.bind("<<Modified>>", self._modified, add="+")
+        else:
+            self._var = tk.StringVar(self)
+            self.inner.configure(textvariable=self._var)
+            self._trace = self._var.trace_add("write", lambda *_: self._changed())
+            self.bind("<Destroy>", self._destroyed, add="+")
+        if hint:
+            self.hint = tk.Label(self, text=hint, font=self.inner.cget("font"), bg=ec.field, fg=ec.hint,
+                                 bd=0, padx=0, pady=0, cursor="xterm")
+            self.hint.bind("<Button-1>", self._press_border)
+            self.hint.bind("<Button-3>", self._context_menu)
+            self.inner.bind("<KeyRelease>", lambda e: self.update_hint(), add="+")   # 조합을 시작하면 숨긴다
         self.fit()
+        self.update_hint()
+
+    def text(self):
+        w = self.inner
+        return w.get("1.0", "end-1c") if isinstance(w, tk.Text) else w.get()
+
+    def update_hint(self):
+        """안내 글: 칸이 비었고 한글을 조합하는 중도 아니면 보인다(맥 placeholder 와 같게 눌러도 안 사라짐)"""
+        if not self.hint:
+            return
+        try:
+            show = not self.text() and not (self.focused and ime_composing(self.inner))
+            placed = bool(self.hint.winfo_manager())
+            if show and not placed:      # 칸 글자 자리(한 줄 칸은 세로 가운데, 여러 줄 칸은 맨 위)
+                if isinstance(self.inner, tk.Text):
+                    self.hint.place(in_=self.inner, x=self._hint_x(), y=0, anchor="nw")
+                else:
+                    self.hint.place(in_=self.inner, x=self._hint_x(), rely=0.5, anchor="w")
+                self.hint.lift()
+            elif placed and not show:
+                self.hint.place_forget()
+        except tk.TclError:
+            pass
+
+    def _hint_x(self):
+        """안내 글 왼쪽 끝 = 글자 시작 자리 + 깜빡이는 커서의 오른쪽 반(커서는 글자 시작 자리를 가운데로 그려진다).
+        안내 글은 칸 위에 얹은 창이라, 글자 시작 자리에 바로 두면 빈 칸을 눌러도 커서가 가려 안 보였다"""
+        w = self.inner
+        try:
+            iw = int(w.cget("insertwidth"))
+        except (tk.TclError, ValueError):
+            iw = 2
+        return (0 if isinstance(w, tk.Text) else self.HINT_X) + iw - iw // 2
+
+    def _changed(self):
+        self.update_hint()
+        if self.on_change:
+            self.on_change()
+
+    def _destroyed(self, e):
+        """칸이 없어질 때 변수 감시를 뗀다(안 떼면 감시 명령이 이 칸을 붙잡아 편집 칸을 열 때마다 쌓인다)"""
+        if e.widget is self and self._trace:
+            try:
+                self._var.trace_remove("write", self._trace)
+            except tk.TclError:
+                pass
+            self._trace = None
+
+    def _modified(self, e=None):
+        try:
+            if not self.inner.edit_modified():
+                return
+            self.inner.edit_modified(False)      # 다음에 바뀔 때도 알림이 오게
+        except tk.TclError:
+            return
+        self._changed()
+
+    def _press_border(self, e=None):
+        """테두리·안내 글을 누름: 안의 칸으로. 다른 칸에서 한글을 조합하는 중이면 먼저 확정하고(그 글자는 그 칸에) 옮긴다"""
+        f = focused_field(self)
+        if f is not None and f is not self.inner and commit_ime(f):
+            idle_call(self.inner, self.inner.focus_set)
+        else:
+            self.inner.focus_set()
+
+    def _press_inner(self, e):
+        """다른 칸에서 한글을 조합하는 중에 이 칸을 누르면: 그 글자를 먼저 확정해 그 칸에 넣고 나서 이 칸으로 옮긴다
+        (바로 옮기면 확정된 글자가 이 칸으로 들어갔다 — Tk 는 키 입력을 처리하는 순간의 칸에 넣는다). 아니면 Tk 기본 누르기"""
+        f = focused_field(self)
+        if f is None or f is self.inner or not commit_ime(f):
+            return None
+        w, x, y = self.inner, e.x, e.y
+
+        def later():
+            try:   # Tk 기본 누르기와 같은 일: 누른 자리에 커서, 고른 글 풀기, 이 칸으로
+                if isinstance(w, tk.Text):
+                    w.tk.call("tk::TextButton1", w._w, x, y)
+                    w.tag_remove("sel", "1.0", "end")
+                else:
+                    w.tk.call("tk::EntryButton1", w._w, x)
+                    w.selection_clear()
+            except tk.TclError:
+                w.focus_set()
+        idle_call(w, later)
+        return "break"
+
+    def _context_menu(self, e):
+        """오른쪽 클릭 메뉴(맥은 시스템이 띄운다). 고를 글이 없으면 잘라내기·복사, 클립보드가 비면 붙여넣기를 흐리게"""
+        w = self.inner
+        commit_ime(focused_field(self))
+        text = isinstance(w, tk.Text)
+        try:
+            has_sel = bool(w.tag_ranges("sel")) if text else bool(w.selection_present())
+        except tk.TclError:
+            has_sel = False
+        try:
+            has_clip = bool(w.clipboard_get())
+        except tk.TclError:
+            has_clip = False
+
+        def do(ev):
+            return lambda: (w.focus_set(), w.event_generate(ev))
+        es = []
+        if text:
+            try:
+                can_undo = bool(int(w.edit("canundo")))
+            except (tk.TclError, ValueError):
+                can_undo = True
+            es += [("실행 취소", do("<<Undo>>") if can_undo else None), None]
+        es += [("잘라내기", do("<<Cut>>") if has_sel else None),
+               ("복사", do("<<Copy>>") if has_sel else None),
+               ("붙여넣기", do("<<Paste>>") if has_clip else None),
+               None,
+               ("모두 선택", do("<<SelectAll>>"))]
+        self.app.popup(self.app._fill_menu(self.app._menu("_field_menu"), es), e.x_root, e.y_root)
+        return "break"
 
     def fit(self):
         self.inner.update_idletasks()
@@ -2257,6 +4051,7 @@ class RoundField(tk.Canvas):
     def _focus(self, on):
         self.focused = on
         self.draw()
+        self.update_hint()
 
     def draw(self):
         w, h = max(self.winfo_width(), 20), int(self.cget("height"))
@@ -2279,7 +4074,7 @@ class CheckBox(tk.Canvas):
         self.h = app.I(21)
         self.w = int(self.box + app.P(5) + self.f.measure(text) + 2)
         super().__init__(parent, width=self.w, height=self.h, bg=ec.bg, highlightthickness=0, bd=0, cursor="hand2")
-        self.bind("<Button-1>", lambda e: self.toggle())
+        self.bind("<Button-1>", lambda e: after_ime(self, self.toggle))     # 조합 중인 한글을 먼저 확정
         self.draw()
 
     def toggle(self):
@@ -2320,8 +4115,7 @@ class Segmented(tk.Canvas):
         x = 0
         for (k, _), w in zip(self.options, self.widths):
             if x <= e.x < x + w:
-                self.set(k)
-                self.on_change(k)
+                after_ime(self, lambda k=k: (self.set(k), self.on_change(k)))     # 조합 중인 한글을 먼저 확정
                 return
             x += w
 
@@ -2346,10 +4140,12 @@ class Segmented(tk.Canvas):
 
 
 class CatPicker(RoundButton):
-    """분류 고르기 단추(맥 Picker 메뉴): 「회사 ⌄」를 누르면 분류 목록이 뜬다"""
+    """분류 고르기 단추(맥 Picker 메뉴): 「회사 ⌄」를 누르면(누르는 순간) 분류 목록이 뜬다. 목록 메뉴는 하나를 다시 쓴다"""
+    PRESS = True
 
     def __init__(self, parent, app, ec, cats, value):
         self.cats, self.value = cats, value
+        self._menu = None
         RoundButton.__init__(self, parent, app, ec, self._label(value), self._open, kind="plain", pt_h=24, padx=14)
 
     @staticmethod
@@ -2367,7 +4163,10 @@ class CatPicker(RoundButton):
         self.draw()
 
     def _open(self):
-        m = tk.Menu(self, tearoff=0)
+        if self._menu is None:
+            self._menu = tk.Menu(self, tearoff=0)
+        m = self._menu
+        m.delete(0, "end")
         for c_ in self.cats:
             m.add_command(label=("✓ " if c_ == self.value else "    ") + c_, command=lambda v=c_: self.set(v))
         m.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
@@ -2384,17 +4183,27 @@ class Editor:
         self.frame = f = tk.Frame(app.cv, bg=ec.bg)
         gap = a.I(SPEC["edit_gap"])
         # 제목
-        self.tf = RoundField(f, a, ec, lambda p: tk.Entry(p, font=a.font("titleRegular")), padx=6, h_pt=25)
+        self.tf = RoundField(f, a, ec, lambda p: tk.Entry(p, font=a.font("titleRegular")), padx=6, h_pt=25,
+                             hint="할 일")
         self.title = self.tf.inner
         self.title.insert(0, (it or {}).get("title", ""))
         self.tf.pack(fill="x")
-        # 메모(2~8줄)
+        # 메모(2~8줄). Enter = 저장, Shift+Enter(또는 Alt+Enter) = 줄바꿈(맥: ↩ 저장, ⌥↩ 줄바꿈), Ctrl+Z = 되돌리기
         self.mf = RoundField(f, a, ec, lambda p: tk.Text(p, font=a.font("memo"), height=2, wrap="word",
-                                                         padx=0, pady=0, spacing2=a.I(1.5)), padx=6, h_pt=38)
+                                                         padx=0, pady=0, spacing2=a.I(1.5),
+                                                         undo=True, autoseparators=True),
+                             padx=6, h_pt=38, hint="세부 메모 (줄바꿈은 Shift+Enter)")
         self.memo = self.mf.inner
         self.memo.insert("1.0", (it or {}).get("memo") or "")
+        self.memo.edit_reset()                  # 처음 넣은 메모는 되돌리기로 지워지지 않게
+        self.mf.update_hint()
         self.mf.pack(fill="x", pady=(gap, 0))
         self.memo.bind("<KeyRelease>", lambda e: self._grow(), add="+")
+        self.memo.bind("<Return>", lambda e: (self.save(), "break")[1])
+        for k in ("<Shift-Return>", "<Alt-Return>"):
+            self.memo.bind(k, self._newline)
+        self.memo.bind("<Tab>", lambda e: self._tab(e, "tk_focusNext"))          # 여러 줄 칸도 Tab 은 다음 칸으로
+        self.memo.bind("<Shift-Tab>", lambda e: self._tab(e, "tk_focusPrev"))
         # 마감: □마감 [12/8] 12/8(화) …… 오늘 내일
         row = tk.Frame(f, bg=ec.bg, height=a.I(21))
         row.pack(fill="x", pady=(gap, 0))
@@ -2412,7 +4221,7 @@ class Editor:
         for label, days in (("내일", 1), ("오늘", 0)):
             b = tk.Label(row, text=label, font=a.font("small"), bg=ec.bg, fg=ec.accent, cursor="hand2")
             b.pack(side="right", padx=(a.I(6), 0))
-            b.bind("<Button-1>", lambda e, n=days: self._set_due(n))
+            b.bind("<Button-1>", lambda e, b=b, n=days: after_ime(b, lambda: self._set_due(n)))
         self._due_changed()
         # 상태 단추줄
         self.status = (it or {}).get("status", "todo")
@@ -2435,7 +4244,7 @@ class Editor:
         brow.pack(fill="x", pady=(gap, 0))
         if it:
             RoundButton(brow, a, ec, "삭제", self.delete).pack(side="left")
-        self.save_btn = RoundButton(brow, a, ec, "저장", self.save, kind="primary")
+        self.save_btn = RoundButton(brow, a, ec, "저장", self.save, kind="primary", refresh=self._can_save)
         self.save_btn.pack(side="right")
         RoundButton(brow, a, ec, "취소", self.cancel).pack(side="right", padx=(0, a.I(8)))
         for w in (self.title, self.due):
@@ -2443,6 +4252,8 @@ class Editor:
         for w in (self.title, self.memo, self.due, f):
             w.bind("<Escape>", lambda e: self.cancel())
         self.title.bind("<KeyRelease>", lambda e: self._can_save(), add="+")
+        self.tf.on_change = self._can_save      # 오른쪽 클릭 메뉴로 붙여넣기·잘라내기 해도
+        self.mf.on_change = self._grow
         self._can_save()
         app.root.after(30, self._focus)
 
@@ -2469,6 +4280,26 @@ class Editor:
             self.mf.fit()
             if self.placed:
                 self.app.root.after_idle(self.app.render)
+
+    def _newline(self, e=None):
+        """메모 줄바꿈(Shift+Enter·Alt+Enter). 고른 글이 있으면 지우고 넣는다(Tk 기본 Enter 와 같게)"""
+        try:
+            self.memo.tk.call("tk::TextInsert", self.memo._w, "\n")
+        except tk.TclError:
+            self.memo.insert("insert", "\n")
+        self.memo.see("insert")
+        self._grow()
+        return "break"
+
+    def _tab(self, e, which):
+        """Tab·Shift+Tab: 다음·앞 칸으로(Tk 기본 칸 옮기기와 같게 — 한 줄 칸으로 가면 글을 다 고른다)"""
+        try:
+            nxt = e.widget.tk.call(which, e.widget._w)
+            if nxt:
+                e.widget.tk.call("tk::TabToWindow", nxt)
+        except tk.TclError:
+            pass
+        return "break"
 
     def _set_due(self, days):
         d = dt.date.today() + dt.timedelta(days=days)
@@ -2517,7 +4348,8 @@ class Editor:
         self._due_changed()
 
     def _can_save(self):
-        ok = bool(self.title.get().strip())
+        """제목이 있어야 저장. 첫 글자를 조합하는 중이어도 글로 친다(저장을 누르면 확정된 다음에 저장)"""
+        ok = bool(self.title.get().strip()) or (focused_field(self.title) is self.title and ime_composing(self.title))
         self.save_btn.set_enabled(ok)
         return ok
 
@@ -2526,6 +4358,8 @@ class Editor:
             return
         a = self.app
         t = self.title.get().strip()
+        if not t:     # 조합 중인 글자뿐이고 아직 칸에 안 들어옴(Enter 와 겹침 등) → 이번엔 저장 안 함
+            return
         mv = self.memo.get("1.0", "end").strip()
         dv = None
         if self.cb.value:
@@ -2536,10 +4370,13 @@ class Editor:
                 return
         if self.it:   # 바뀐 칸만 쓴다(열었다 그대로 저장하면 파일을 안 건드림)
             dlog(f"편집 저장 {self.it['id']}")
-            a.store.set_fields(self.it["id"], title=t, memo=mv, due=dv, status=self.status, cat=self.cat.get())
+            ok = a.store.set_fields(self.it["id"], title=t, memo=mv, due=dv, status=self.status, cat=self.cat.get())
         else:
             dlog(f"새 항목 저장 {self.cat.get()}")
-            a.store.add(self.cat.get(), t, dv, mv, status=self.status)
+            ok = a.store.add(self.cat.get(), t, dv, mv, status=self.status) is not None
+        if not ok:    # 저장 못 함(잠김·연결 끊김 등) → 쓰던 글은 그대로 두고 알림만(다시 누르면 된다)
+            a.render()
+            return
         a.close_editor(rerender=True)
 
     def cancel(self):
@@ -2547,7 +4384,9 @@ class Editor:
         self.app.close_editor(rerender=True)
 
     def delete(self):
-        self.app.store.delete(self.it["id"])
+        if not self.app.store.delete(self.it["id"]):
+            self.app.render()
+            return
         self.app.close_editor(rerender=True)
 
     def restyle(self):
@@ -2744,6 +4583,336 @@ def selftest():
     r.update()
     check(f"글자 1.15배 → 폭 {w0}→{r.winfo_width()}", near(r.winfo_width(), w0 * 1.15, 0.03))
     app.set_scale(1.0)
+    # 기록·자동 실행 상태 읽기(창 없이)
+    check("종료 코드를 16진수·이름으로", exit_name(0xC0000005) == "0xC0000005(충돌·접근 위반)"
+          and exit_name(-1) == "0xFFFFFFFF(강제 종료)" and exit_name(0) == "0x00000000")
+    check("작업 관리자에서 끈 자동 실행을 알아봄(첫 바이트 홀수 = 꺼짐)", startup_disabled(b"\x03\0\0\0")
+          and not startup_disabled(b"\x02\0\0\0") and not startup_disabled(None))
+    # 데이터 연결: 잠겨 있으면 1.5초만 기다리고 알림(위젯은 안 죽음) · 데이터 드라이브가 없어도 안 죽음
+    if WIN:
+        lid = st.add(st.cats()[0], "잠금 시험", None, "")
+        t0 = time.time()
+        with core.locked():
+            ok_ = st.set_fields(lid, memo="잠겨 있음")
+        waited = time.time() - t0
+        ban = app.banner()
+        check(f"잠겨 있으면 저장 안 하고 알림({waited:.1f}초 기다림)", ok_ is False and waited < 4
+              and ban and "다시 눌러" in ban[0])
+        app._notice = None
+        st.delete(lid)
+        gone = next((f"{c}:\\" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\")), None)
+        if gone:
+            keep = core.DATA
+            core.DATA = os.path.join(gone, "ClTodo", "todos.json")
+            try:
+                s2 = Store()
+                check(f"데이터 드라이브({gone})가 없어도 안 죽고 알림", s2.offline and "열 수 없어요" in (s2.problem or ""))
+                check("드라이브가 없는 동안 저장은 안 함(알림)", s2.add("일", "x") is None and s2.offline)
+            finally:
+                core.DATA = keep
+    # 데이터 경로가 폴더(「data」에 폴더까지만 적음): 머리줄에 고치는 법 · 같은 실패는 기록 한 줄 · 다시 읽는 간격이 늘어남
+    # (예전엔 빈 목록에 알림 없이 매초 기록 한 줄 + 50ms 멈춤 — 12/10 검토)
+    keep, keep_log = core.DATA, globals()["dlog"]
+    folder = os.path.join(os.path.dirname(os.path.abspath(keep)), "selftest-folder.json")
+    logs = []
+    try:
+        os.makedirs(folder, exist_ok=True)
+        core.DATA = folder
+        globals()["dlog"] = logs.append                 # 시험 중에는 기록을 안 쓰므로 여기서 센다
+        s3 = Store()
+        first = s3.problem or ""
+        for _ in range(6):                              # tick 6번(간격을 기다리지 않고)
+            s3._next_try = 0.0
+            s3.reload()
+        wait, n_run = s3._next_try - time.monotonic(), s3._fail_run
+        held = s3.reload() is False and s3._fail_run == n_run      # 간격 안 → 다시 읽지 않음
+        s3._fail_stamp = None                                       # 파일이 바뀐 셈 → 간격과 상관없이 바로
+        s3.reload()
+        fails = [m_ for m_ in logs if m_.startswith("읽기 실패")]
+        check(f"데이터 경로가 폴더면 고치는 법을 알림 · 같은 실패 기록은 한 줄({len(fails)}) · 간격이 늘어남({wait:.1f}초)",
+              first.startswith("데이터 위치가 폴더예요(") and "파일 이름(todos.json)까지" in first and len(fails) == 1
+              and n_run == 7 and 3 < wait <= 5 and held and s3._fail_run == n_run + 1)
+    finally:
+        core.DATA = keep
+        globals()["dlog"] = keep_log
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    real_load = core.load
+
+    def bad_load(*a, **k):
+        raise PermissionError(13, "Permission denied")
+    try:
+        core.load = bad_load
+        s4 = Store()                                    # 처음부터 못 읽음 → 첫 실패에 바로 알림(빈 목록만 보이지 않게)
+        first = s4.problem or ""
+        core.load = real_load
+        s4.reload(force=True)
+        back = s4.problem is None and s4._fail_run == 0
+        items4 = list(s4.data["items"])
+        core.load = bad_load
+        seen = []
+        for _ in range(5):                              # 읽던 중에 못 읽음 → 5번 잇달아 못 읽으면 알림(옛 내용 그대로)
+            s4.reload(force=True)
+            seen.append(s4.problem)
+        check("처음부터 못 읽으면 바로 알림 · 다시 읽히면 지움 · 읽던 중엔 5번 잇달아 못 읽어야 알림(옛 내용 그대로)",
+              first.startswith("데이터 파일을 읽지 못했어요(") and back and seen[:4] == [None] * 4
+              and (seen[4] or "").startswith("데이터 파일을 지금 못 읽어요(") and s4.data["items"] == items4)
+    finally:
+        core.load = real_load
+    # 부드러운 스크롤: 목표에 서면 끝난다(예전엔 1px 남짓 남으면 영영 돌았다 — 12/10) · 터치패드(Tk 9) · 꼬리표 안 쌓임
+    app.set_mode("full")
+    sids = [st.add(st.cats()[0], f"스크롤 시험 {i}", None, "") for i in range(14)]
+    keep_h = app.full_h
+    app.full_h = app.I(260)
+    app.render()
+    r.update()
+
+    def settle():
+        end = time.time() + 2
+        while app._scrolling and time.time() < end:
+            r.update()
+            time.sleep(0.01)
+    n_act = app._n_action
+    res = []
+    for d in (-120, -120 * 40, 120 * 40):          # 한 칸 · 맨 아래까지 · 맨 위까지
+        app._wheel(type("E", (), {"widget": app.cv, "delta": d})())
+        tgt = app._sy_target
+        settle()
+        res.append((tgt, app.cv.canvasy(0), app._scrolling))
+    check(f"휠 스크롤이 목표에 서고 끝남 {res}", all(t is not None and abs(y - round(t)) <= 1 and not s for t, y, s in res))
+    y0 = app.cv.canvasy(0)
+    app._touch(type("E", (), {"widget": app.cv, "delta": 0xFFC4})())     # 터치패드: 세로 -60(아래로 반 칸)
+    settle()
+    check(f"터치패드 스크롤 → 아래로 ({y0} → {app.cv.canvasy(0)})", app.cv.canvasy(0) > y0)
+    if tk.TkVersion >= 9:   # 진짜 이벤트로도: 묶임 → 처리기까지 닿음(Tk 8.6 에는 이 이벤트가 없다)
+        y0 = app.cv.canvasy(0)
+        try:
+            app.cv.event_generate("<TouchpadScroll>", delta=0xFFC4)
+            settle()
+            moved = app.cv.canvasy(0)
+        except tk.TclError as ex:
+            moved = f"오류 {ex}"
+        check(f"<TouchpadScroll> 이 묶여 있고 이벤트로 아래로 ({y0} → {moved})",
+              "<TouchpadScroll>" in r.bind_all() and isinstance(moved, float) and moved > y0)
+    check(f"스크롤해도 꼬리표가 안 쌓임 ({n_act} → {app._n_action})", app._n_action == n_act and not app._scrolling)
+
+    # 막 연 편집 칸이 보이는 영역 밖이면 보이게 스크롤(할일이 많으면 칸이 화면 밖에서 열려 쓰는 줄이 안 보였다 — 12/10)
+    def ed_in_view():
+        view, cur = app.cv.winfo_height(), app.cv.canvasy(0)
+        top, bot = app._ed_span or (-1, -1)
+        if bot - top > view:                            # 칸이 보이는 높이보다 길면 위끝
+            return abs(cur - top) <= 1, cur
+        return app.editor is not None and cur - 1 <= top and bot <= cur + view + 1, cur
+    app._scroll_to(10 ** 6)                             # 맨 아래에서 첫 분류 ＋ → 칸은 위쪽 밖
+    r.update()
+    c0 = app.cv.canvasy(0)
+    app.start_new(st.cats()[0])
+    r.update()
+    up_ok, c1 = ed_in_view()
+    app.close_editor(rerender=True)
+    app._scroll_to(0)                                   # 맨 위에서 아래쪽 항목 고치기 → 칸은 아래쪽 밖
+    r.update()
+    low = st.in_cat(st.cats()[0])[-1]
+    app.start_edit(st.cats()[0], low)
+    r.update()
+    down_ok, c2 = ed_in_view()
+    app.close_editor(rerender=True)
+    r.update()
+    check(f"막 연 편집 칸이 보이게 스크롤(위로 {c0:.0f}→{c1:.0f} · 아래로 0→{c2:.0f})",
+          up_ok and c1 < c0 and down_ok and c2 > 0)
+    for i_ in sids:
+        st.delete(i_)
+    app.full_h = keep_h
+    app.render()
+    r.update()
+    # 메뉴는 열 때마다 새로 만들지 않는다(12/10: 창 자원이 쌓임)
+    m1 = app.build_menu()
+    kids, subs = len(r.winfo_children()), len(m1.winfo_children())
+    cmds = len(r.tk.call("info", "commands"))
+    for _ in range(5):
+        m2 = app.build_menu()
+    check(f"⋯ 메뉴를 다시 씀(열 때마다 새로 안 만듦 · 하위 메뉴 {subs}→{len(m1.winfo_children())} · "
+          f"Tcl 명령 {cmds}→{len(r.tk.call('info', 'commands'))})",
+          m2 is m1 and len(r.winfo_children()) == kids and len(m1.winfo_children()) == subs
+          and len(r.tk.call("info", "commands")) == cmds
+          and "클투두 종료" in [m1.entrycget(i, "label") for i in range(m1.index("end") + 1) if m1.type(i) == "command"])
+    # 설명 풍선: 모니터 오른쪽 아래 끝에서도 화면 안(왼쪽·위로 뒤집힘)
+    L, T, R, B = app.work_area()
+    app.tip.text = "설명 " * 40
+    app.tip._show(R - 3, B - 3)
+    tw = app.tip.tw
+    tw.update()
+    tg = (tw.winfo_rootx(), tw.winfo_rooty(), tw.winfo_width(), tw.winfo_height())
+    app.tip.hide()
+    check(f"오른쪽 아래 끝의 설명 풍선도 작업 영역 안 {tg} ⊂ {(L, T, R, B)}",
+          L <= tg[0] and T <= tg[1] and tg[0] + tg[2] <= R and tg[1] + tg[3] <= B)
+    # 새 항목 칸: 빈 칸에 흐린 안내 글(맥 placeholder), 쓰면 숨김. 안내 글이 놓였는지(place)로 본다 — 화면에 보이는지
+    # (ismapped)는 칸이 보이는 영역 안일 때만 참이라 데이터 양에 따라 달라졌다(12/10). 보이는지는 칸을 보이게 스크롤한 뒤 따로 본다
+    app.start_new(st.cats()[0])
+    r.update()
+    ed = app.editor
+    check("빈 제목·메모에 안내 글", ed is not None and ed.tf.hint.winfo_manager() == "place"
+          and ed.mf.hint.winfo_manager() == "place")
+    if ed:
+        check("편집 칸이 보이는 곳에 열려 안내 글이 실제로 보임", ed_in_view()[0] and ed.tf.hint.winfo_ismapped()
+              and ed.mf.hint.winfo_ismapped())
+        ed.title.insert(0, "안내 글 시험")
+        r.update()
+        check("글을 쓰면 안내 글 숨김 · 저장 켜짐", ed.tf.hint.winfo_manager() == "" and ed.save_btn.enabled)
+    app.close_editor(rerender=True)
+    r.update()
+    if WIN:   # 바에도 맨 오른쪽 ⋯ → − 단추가 전체·바에서 같은 자리
+        def btn_x(tip):
+            for tag, a_ in app._actions.items():
+                if a_.get("tip") == tip and app.hc.bbox(tag):
+                    return app.hc.bbox(tag)[0]
+        x_full = btn_x("바로 줄이기 (맨 위 한 줄만)")
+        app.set_mode("mini")
+        r.update()
+        x_mini = btn_x("더 줄이기 (캐릭터만)")
+        check(f"− 단추가 전체·바에서 같은 자리 ({x_full}·{x_mini})", x_full is not None and x_full == x_mini)
+        app.set_mode("full")
+        r.update()
+    if WIN:   # 오른쪽 클릭: 머리줄(전체·접힘)·바·캐릭터 = ⋯ 메뉴(윈도우만) · 항목 줄은 그대로 항목 메뉴. 메뉴는 띄우지 않고 글만 본다
+        def rev(w, x, y):
+            e = type("E", (), {})()
+            e.widget, e.x, e.y = w, int(x), int(y)
+            e.x_root, e.y_root = w.winfo_rootx() + int(x), w.winfo_rooty() + int(y)
+            return e
+
+        def menu_labels():
+            m_ = app.build_menu()
+            return [m_.entrycget(i, "label") for i in range(m_.index("end") + 1) if m_.type(i) != "separator"]
+        got = {}
+        for mode_ in ("full", "compact", "mini"):
+            app.set_mode(mode_)
+            r.update()
+            app.last_popup = None
+            app._rclick(rev(app.hc, app.P(SPEC["header_px"]) + 2, app.hc.winfo_height() / 2))    # 「할일」 글자 위
+            got[mode_] = app.last_popup is not None and app.last_popup == menu_labels()
+        app.set_mode("pet")
+        r.update()
+        app.last_popup = None
+        app._pet_rclick(rev(app.pet, 5, 5))
+        got["pet"] = (app.mode == "pet" and app.last_popup is not None and app.last_popup == menu_labels()
+                      and "캐릭터 펴기 (전체 보기)" in app.last_popup and bool(app.pet.bind("<Button-3>")))
+        app.set_mode("full")
+        r.update()
+        row = next((t_ for t_, a_ in app._actions.items() if a_.get("right") and app.cv.bbox(t_)), None)
+        app.last_popup = None
+        if row:
+            bx = app.cv.bbox(row)
+            app._rclick(rev(app.cv, (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2 - app.cv.canvasy(0)))
+        got["항목 줄"] = bool(row) and (app.last_popup or [None])[0] == "할 일로"
+        check(f"오른쪽 클릭: 머리줄·접힘·바·캐릭터 = ⋯ 메뉴, 항목 줄 = 항목 메뉴 {got}", all(got.values()))
+    if WIN:   # 「업데이트」는 설치본(%APPDATA%\ClTodo\bin · 시험용 CLTODO_* 없음)에서만 · get.ps1·install.ps1 결과 줄 읽기
+        import shutil
+        base = os.path.join(os.path.dirname(os.path.abspath(core.DATA)), "selftest-appdata")   # 가짜 APPDATA(시험 폴더 안)
+        binp = os.path.join(base, "ClTodo", "bin")
+        env0 = {"APPDATA": base}
+        keep_dbg = DEBUG_LOG
+        try:
+            os.makedirs(binp, exist_ok=True)
+            open(os.path.join(binp, "get.ps1"), "w").close()
+            cases = [update_script(binp, env0) == os.path.join(binp, "get.ps1"),
+                     update_script(binp.upper() + os.sep, env0) is not None,          # 대소문자·끝 \ 는 같은 곳
+                     update_script(binp, dict(env0, CLTODO_DATA="x")) is None,
+                     update_script(binp, dict(env0, CLTODO_HOME="x")) is None,
+                     update_script(HERE, env0) is None,                               # 저장소 사본
+                     update_script(binp, {}) is None,
+                     "업데이트" not in [e[0] for e in app.menu_entries() if e]]        # 시험은 CLTODO_DATA 가 있어 늘 안 보임
+            lg = os.path.join(base, "debug.log")
+            globals()["DEBUG_LOG"] = lg
+            with open(lg, "w", encoding="utf-8") as f:
+                f.write("12-10 10:00:00.000 업데이트 실패: 앞 판 줄(누르기 전)\n")
+            pos = debug_log_size()
+            with open(lg, "a", encoding="utf-8") as f:
+                f.write("12-10 10:00:01.000 업데이트: 받는 중(https://x)\n"
+                        "12-10 10:00:02.000 업데이트 실패(받기): 원격 이름을 확인할 수 없습니다\n"
+                        "12-10 10:00:03.000 알림: 업데이트 실패: 위젯이 남긴 줄\n")
+            line = update_result_line(pos)
+            outs = [update_outcome(line), update_outcome("이미 설치·업데이트 중이에요."),
+                    update_outcome("업데이트(메뉴): 버전 a (새 버전 b 은 안 켜져서 되돌림)"),
+                    update_outcome("업데이트(메뉴): 버전 a → b — 문제: 바로 가기"),
+                    update_outcome("업데이트(메뉴): 버전 a → b", alive=True), update_outcome(None)]
+            cases += [line == "업데이트 실패(받기): 원격 이름을 확인할 수 없습니다",
+                      outs[0] == (line, True),
+                      outs[1] == ("업데이트 실패: 이미 설치·업데이트 중이에요.", True),
+                      outs[2] is not None and outs[2][1] and outs[2][0].startswith("업데이트 실패: 버전 a ("),
+                      outs[3] is not None and outs[3][1] and outs[3][0].startswith("업데이트 실패: 버전 a → b — 문제:"),
+                      outs[4] == ("업데이트했어요: 버전 a → b — 다시 켜면 새 버전이에요", False),
+                      outs[5] is None]
+            check(f"「업데이트」는 설치본에서만(시험용 CLTODO_*·저장소 사본은 안 보임) · 결과 줄 읽기 "
+                  f"(틀린 것 {[i for i, c in enumerate(cases) if not c]})", all(cases))
+        finally:
+            globals()["DEBUG_LOG"] = keep_dbg
+            shutil.rmtree(base, ignore_errors=True)
+    if WIN:   # 전체 화면 판정: 앞 창이 캐릭터 모니터를 다 덮을 때만 탐색기(SHQueryUserNotificationState, 동기)에 묻는다
+        g_ = app.geo()
+        pm = _monitor_of(*g_)
+        mapi = _mon_api()
+        mi = mapi.MI()
+        mi.cbSize = mapi.ct.sizeof(mi)
+        mapi.u.GetMonitorInfoW(pm, mapi.ct.byref(mi))
+        mr = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
+        full = dict(hwnd=1, cls="UnityWndClass", ours=False, rect=(mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] + 8),
+                    mon=pm, mon_rect=mr)
+        asked, state = [], [3]
+        keep_fg, keep_uns = _fg_info, user_notification_state
+        res = {}
+        try:
+            real_fg = keep_fg()                         # 진짜 앞 창 정보(이 프로세스 안에서만 — 탐색기에 묻지 않음)
+            globals()["user_notification_state"] = lambda: asked.append(1) or state[0]
+            for name, info, st_ in (("전체 화면", full, 3),
+                                    ("최대화(아래가 덜 덮임)", dict(full, rect=(mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] - 40)), 3),
+                                    ("바탕 화면", dict(full, cls="WorkerW"), 3), ("작업 표시줄", dict(full, cls="Shell_TrayWnd"), 2),
+                                    ("우리 창", dict(full, ours=True), 3), ("다른 모니터", dict(full, mon=(pm or 0) + 1), 3),
+                                    ("앞 창 없음", None, 3), ("전체 화면·알림 상태 5", full, 5)):
+                globals()["_fg_info"] = lambda info=info: info
+                state[0], n0 = st_, len(asked)
+                res[name] = (fullscreen_app_beside(*g_), len(asked) - n0)
+        finally:
+            globals()["_fg_info"], globals()["user_notification_state"] = keep_fg, keep_uns
+        want = {"전체 화면": (True, 1), "최대화(아래가 덜 덮임)": (False, 0), "바탕 화면": (False, 0), "작업 표시줄": (False, 0),
+                "우리 창": (False, 0), "다른 모니터": (False, 0), "앞 창 없음": (None, 0), "전체 화면·알림 상태 5": (False, 1)}
+        check(f"전체 화면 판정: 앞 창이 캐릭터 모니터를 다 덮을 때만 탐색기에 물음 {res}",
+              res == want and (real_fg is None or isinstance(real_fg, dict)))
+    if WIN:   # 모니터 오른쪽 아래 구석에서 캐릭터를 펴도 그 모니터 작업 영역 안(12/10: 아래가 잘리고 주 모니터로 튐)
+        L, T, R, B = app.work_area()
+        app.set_mode("pet")
+        r.update()
+        side = app.I(SPEC["pet"])
+        app.set_geo(x=R - side - 2, y=B - side - 2)
+        r.update()
+        app._pet_down(type("E", (), {"x_root": R - 20, "y_root": B - 20})())
+        app._pet_up(None)
+        r.update()
+        g_ = app.geo()
+        check(f"구석에서 캐릭터 펴기 → 작업 영역 안 {g_} ⊂ {(L, T, R, B)}", app.mode == "full" and L <= g_[0] and T <= g_[1]
+              and g_[0] + g_[2] <= R and g_[1] + g_[3] <= B)
+        app.place_default()
+        app.full_h = app.geo()[3]
+        app.render()
+        r.update()
+    if WIN:   # 알림 영역 아이콘 창 메시지(누르기·두 번 누르기·오른쪽 클릭·탐색기 다시 켜짐)가 와도 죽지 않음(12/10 abort)
+        import ctypes
+        app.set_mode("full")
+        r.update()
+        tray = Tray(app, test=True)
+        u = ctypes.windll.user32
+        for lp in (0x0201, 0x0202, 0x0203, 0x0202, 0x0205):    # DOWN·UP·DBLCLK·UP(두 번 누르기) · 오른쪽 UP
+            u.PostMessageW(tray.hwnd, Tray.WM_TRAY, 1, lp)
+        u.PostMessageW(tray.hwnd, tray.taskbar_created, 0, 0)
+        end = time.time() + 0.8
+        while time.time() < end:
+            r.update()
+            time.sleep(0.02)
+        check("알림 영역 아이콘 메시지 처리 후 살아 있음 · 두 번 누르면 보이는 채", not tray.pending
+              and r.state() != "withdrawn" and tray.last_menu and "클투두 종료" in tray.last_menu)
+        tray.remove()
+        r.update()
     shot = os.environ.get("CLTODO_SHOT_WAIT")
     if shot:   # 화면 확인용: 잠깐 띄워 둔다(CLTODO_SHOT_STYLE=square 면 네모, CLTODO_SHOT_MODE=pet 이면 캐릭터)
         app.set_style(os.environ.get("CLTODO_SHOT_STYLE", "round"))
@@ -2820,6 +4989,9 @@ def demo():
 
 
 def main():
+    if "--make-icon" in sys.argv:   # 설치 스크립트용: 바로 가기 아이콘(.ico)만 쓰고 끝(창·잠금 없음)
+        i = sys.argv.index("--make-icon")
+        sys.exit(make_icon(sys.argv[i + 1] if i + 1 < len(sys.argv) else os.path.join(HERE, "cltodo.ico")))
     if "--selftest" in sys.argv:
         sys.exit(selftest())
     if "--demo" in sys.argv:
@@ -2827,6 +4999,7 @@ def main():
     if "--keepalive" in sys.argv:
         sys.exit(keepalive())
     if not take_instance_lock():
+        dlog("이미 떠 있음 → 앞으로 나오라는 신호만 남기고 끝(코드 0)")
         try:   # 이미 떠 있음 → 그쪽에 「앞으로 나와」 신호만 남기고 끝낸다
             with open(SHOW_FILE, "w", encoding="utf-8") as f:
                 f.write(str(time.time()))
@@ -2834,20 +5007,19 @@ def main():
             pass
         return
     # 꺼진 이유를 남긴다: 파이썬 오류는 debug.log 에 traceback, 파이썬 밖(Tk 등)에서 죽으면 faulthandler 가 crash.log 에 스택을.
-    # crash.log 를 따로 두는 건 열어 둔 채로는 윈도우에서 debug.log 를 1MB 때 지울 수 없어서
+    # crash.log 를 따로 두는 건 열어 둔 채로는 윈도우에서 debug.log 를 1MB 때 넘길(이름 바꿀) 수 없어서.
+    # 200KB 넘으면 crash.log.1 로 넘긴다(지우면 바로 앞 판의 충돌 흔적이 사라졌다). 못 넘겨도(누가 열고 있음) 이어 쓰고 faulthandler 는 켠다
+    rotate_log(CRASH_LOG, 200_000)
     try:
         import faulthandler
-        crash = os.path.join(core.SUPPORT, "crash.log")
-        if os.path.exists(crash) and os.path.getsize(crash) > 200_000:
-            os.remove(crash)
-        _fault_log = open(crash, "a", encoding="utf-8")
+        _fault_log = open(CRASH_LOG, "a", encoding="utf-8")
         _fault_log.write(dt.datetime.now().strftime("%m-%d %H:%M:%S") + f" 켜짐 pid={os.getpid()}\n")
         _fault_log.flush()
         faulthandler.enable(file=_fault_log)
     except Exception:
         pass
-    sys.excepthook = lambda t, v, tb: dlog_exc("시작·종료", t, v, tb)
-    dlog(f"켜짐 pid={os.getpid()}")
+    install_log_hooks("시작·종료")
+    dlog(f"켜짐 pid={os.getpid()} 부모={os.getppid()} job={'안' if in_job() else '밖'}")
     app = App()
     # Tk 콜백 오류는 위젯을 죽이지 않지만(기본 동작 그대로) 흔적은 남긴다
     app.root.report_callback_exception = lambda t, v, tb: dlog_exc("화면 처리", t, v, tb)

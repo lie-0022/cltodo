@@ -93,10 +93,13 @@ PL
 
 # 6) Claude 연결
 if [[ $CLAUDE -eq 1 ]]; then
-  python3 "$SUPPORT/bin/claude_setup.py" install --hook "$SUPPORT/bin/claude_hook.py"
-  python3 "$SUPPORT/bin/claude_setup.py" skill install --skill "$SUPPORT/bin/skill"
+  # 실패해도(settings.json 이 깨짐 등 — 이유는 위에 나옴) 멈추지 않고 7) 켜기까지 간다(set -e). 실행 이름은 python3 로 정해 둔다
+  python3 "$SUPPORT/bin/claude_setup.py" install --hook "$SUPPORT/bin/claude_hook.py" --python python3 \
+    || echo "  Claude 연결을 켜지 못했어요 — 위 안내대로 고친 뒤 설치를 다시 해 주세요(위젯은 그대로 켜요)"
+  python3 "$SUPPORT/bin/claude_setup.py" skill install --skill "$SUPPORT/bin/skill" --python python3 \
+    || echo "  cltodo 스킬을 놓지 못했어요 — 위 안내를 확인해 주세요"
   # 처음 설정: 한 번만 묻는다(이미 답했으면 안 묻는다)
-  STATE="$(python3 "$SUPPORT/bin/todo.py" setup status)"
+  STATE="$(python3 "$SUPPORT/bin/todo.py" setup status)" || STATE=""
   if [[ "$STATE" == "pending" ]]; then
     if [[ -z "$ANSWER" && -t 0 ]]; then
       echo
@@ -109,10 +112,13 @@ if [[ $CLAUDE -eq 1 ]]; then
     fi
     case "$ANSWER" in
       y|Y|yes|예|ㅇ)
-        python3 "$SUPPORT/bin/claude_setup.py" allow --todo "$SUPPORT/bin/todo.py"
-        python3 "$SUPPORT/bin/todo.py" setup consented ;;
+        python3 "$SUPPORT/bin/claude_setup.py" allow --todo "$SUPPORT/bin/todo.py" --python python3 \
+          || echo "  허용 규칙을 넣지 못했어요 — Claude가 todo.py 를 쓸 때 한 번씩 물을 수 있어요"
+        python3 "$SUPPORT/bin/todo.py" setup consented \
+          || echo "  처음 설정 답을 적지 못했어요 — 위 안내대로 config.json 을 고친 뒤 다시 설치하거나, 다음 Claude 대화에서 답하면 돼요" ;;
       n|N|no|아니오|ㄴ)
-        python3 "$SUPPORT/bin/todo.py" setup declined ;;
+        python3 "$SUPPORT/bin/todo.py" setup declined \
+          || echo "  처음 설정 답을 적지 못했어요 — 위 안내대로 config.json 을 고친 뒤 다시 설치하거나, 다음 Claude 대화에서 답하면 돼요" ;;
       *) : ;;   # 터미널이 아니면 그대로 둔다 → Claude가 대화에서 한 번 묻는다
     esac
   fi
