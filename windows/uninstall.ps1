@@ -4,6 +4,7 @@ $support = Join-Path $env:APPDATA "ClTodo"
 $bin = Join-Path $support "bin"
 Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
     Where-Object { $_.CommandLine -like "*cltodo.pyw*" } |
+    Sort-Object { $_.CommandLine -notlike "*--keepalive*" } |   # 지킴이 먼저(위젯을 다시 띄우지 않게)
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 Remove-Item (Join-Path ([Environment]::GetFolderPath("Startup")) "클투두.lnk") -ErrorAction SilentlyContinue
 $setup = Join-Path $bin "claude_setup.py"

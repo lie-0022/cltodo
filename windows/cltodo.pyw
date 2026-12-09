@@ -177,7 +177,7 @@ def set_startup(on):
         target = pyw if os.path.exists(pyw) else exe
         me = os.path.abspath(__file__)
         ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut($env:CL_LNK);"
-              "$s.TargetPath=$env:CL_EXE;$s.Arguments='\"'+$env:CL_PYW+'\"';"
+              "$s.TargetPath=$env:CL_EXE;$s.Arguments='\"'+$env:CL_PYW+'\" --keepalive';"
               "$s.WorkingDirectory=$env:CL_DIR;$s.Description='클투두 — 떠 있는 할일 창';$s.Save()")
         env = dict(os.environ, CL_LNK=lnk, CL_EXE=target, CL_PYW=me, CL_DIR=os.path.dirname(me))
         subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], env=env,
@@ -199,6 +199,39 @@ def dlog(msg):
             f.write(dt.datetime.now().strftime("%m-%d %H:%M:%S.%f")[:-3] + " " + msg + "\n")
     except OSError:
         pass
+
+
+def dlog_exc(where, etype, value, tb):
+    """잡히지 않은 오류를 debug.log 에 남긴다. pythonw 는 stderr 가 없어 그냥 두면 흔적 없이 사라진다(12/8 실제로 그랬음)."""
+    import traceback
+    dlog(f"오류({where}): " + "".join(traceback.format_exception(etype, value, tb)).rstrip())
+
+
+def keepalive():
+    """윈도우 자동 실행용 지킴이. 위젯을 자식으로 띄우고, 비정상으로 끝나면 다시 띄운다.
+    맥 LaunchAgent 의 KeepAlive(SuccessfulExit=false)와 같은 규칙: 메뉴로 끄거나 이미 떠 있어서 끝나면(코드 0) 그대로 둔다.
+    계속 죽는 경우를 막으려고 5분 안에 5번 죽으면 그만 띄운다."""
+    import subprocess
+    me = os.path.abspath(__file__)
+    deaths = []
+    while True:
+        started = time.time()
+        try:
+            code = subprocess.Popen([sys.executable, me], cwd=HERE).wait()
+        except OSError as e:
+            dlog(f"지킴이: 위젯을 못 띄움 ({e})")
+            return 1
+        if code == 0:
+            dlog("지킴이: 위젯이 스스로 끝남(종료 메뉴·이미 떠 있음) → 다시 안 켬")
+            return 0
+        now = time.time()
+        deaths = [t for t in deaths if now - t < 300] + [now]
+        dlog(f"지킴이: 위젯이 비정상 종료(코드 {code}, {int(now - started)}초 돌았음) → 3초 뒤 다시 켬 "
+             f"(5분 안에 {len(deaths)}번째)")
+        if len(deaths) >= 5:
+            dlog("지킴이: 5분 안에 5번 죽어서 그만 켬")
+            return 1
+        time.sleep(3)
 
 
 def on_some_screen(x, y, w, h):
@@ -2106,6 +2139,7 @@ class App:
             dlog("위젯 숨기기")
 
     def quit(self):
+        dlog("종료 메뉴로 끔")
         self._remember()
         if self.tray:
             self.tray.remove()
@@ -2790,6 +2824,8 @@ def main():
         sys.exit(selftest())
     if "--demo" in sys.argv:
         sys.exit(demo())
+    if "--keepalive" in sys.argv:
+        sys.exit(keepalive())
     if not take_instance_lock():
         try:   # 이미 떠 있음 → 그쪽에 「앞으로 나와」 신호만 남기고 끝낸다
             with open(SHOW_FILE, "w", encoding="utf-8") as f:
@@ -2797,7 +2833,25 @@ def main():
         except OSError:
             pass
         return
-    App().root.mainloop()
+    # 꺼진 이유를 남긴다: 파이썬 오류는 debug.log 에 traceback, 파이썬 밖(Tk 등)에서 죽으면 faulthandler 가 crash.log 에 스택을.
+    # crash.log 를 따로 두는 건 열어 둔 채로는 윈도우에서 debug.log 를 1MB 때 지울 수 없어서
+    try:
+        import faulthandler
+        crash = os.path.join(core.SUPPORT, "crash.log")
+        if os.path.exists(crash) and os.path.getsize(crash) > 200_000:
+            os.remove(crash)
+        _fault_log = open(crash, "a", encoding="utf-8")
+        _fault_log.write(dt.datetime.now().strftime("%m-%d %H:%M:%S") + f" 켜짐 pid={os.getpid()}\n")
+        _fault_log.flush()
+        faulthandler.enable(file=_fault_log)
+    except Exception:
+        pass
+    sys.excepthook = lambda t, v, tb: dlog_exc("시작·종료", t, v, tb)
+    dlog(f"켜짐 pid={os.getpid()}")
+    app = App()
+    # Tk 콜백 오류는 위젯을 죽이지 않지만(기본 동작 그대로) 흔적은 남긴다
+    app.root.report_callback_exception = lambda t, v, tb: dlog_exc("화면 처리", t, v, tb)
+    app.root.mainloop()
 
 
 if __name__ == "__main__":

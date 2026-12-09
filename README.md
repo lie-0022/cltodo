@@ -67,6 +67,7 @@ powershell -ExecutionPolicy Bypass -File windows\install.ps1
 ```
 - 파이썬은 [python.org](https://www.python.org) 설치본(tkinter 포함)을 쓴다
 - 놓는 곳: `%APPDATA%\ClTodo\bin\` · 데이터 `%APPDATA%\ClTodo\todos.json` · 시작프로그램에 바로 가기
+- 로그인하면 켜지고, 쓰다가 위젯이 비정상으로 꺼지면 3초 뒤 다시 켜진다(맥과 같음). 알림 영역 메뉴의 「클투두 종료」로 끄면 다시 켜지지 않는다. 꺼진 이유는 `%APPDATA%\ClTodo\debug.log`·`crash.log`에 남는다
 - 윈도우 11 · 파이썬 3.14에서 확인했다(2026-12-04): `install.ps1` 설치, 위젯 시험 9개(전체·접힘·바·캐릭터), 동시 수정, 그리고 Claude Code 안에서의 반영 — 토큰도 맥과 같게 나왔다([윈도우 측정](bench/RESULTS_windows.md)). 윈도우에서는 Claude가 명령을 다른 모양으로 부를 때가 있어 허락을 한 번 더 물을 수 있다
 
 ### 공통

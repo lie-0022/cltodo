@@ -33,8 +33,9 @@ if (-not (Test-Path $pyw)) { $pyw = $py }
 
 # 2) 떠 있는 위젯 끄기 → 파일 놓기
 if (-not $NoLaunch) {
-    Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
-        Where-Object { $_.CommandLine -like "*cltodo.pyw*" } |
+    # 지킴이(--keepalive)를 먼저 꺼야 위젯을 끄자마자 다시 띄우지 않는다
+    $procs = Get-CimInstance Win32_Process -Filter "Name like 'python%'" | Where-Object { $_.CommandLine -like "*cltodo.pyw*" }
+    $procs | Sort-Object { $_.CommandLine -notlike "*--keepalive*" } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 New-Item -ItemType Directory -Force -Path $bin | Out-Null
@@ -51,7 +52,8 @@ $lnk = Join-Path $startup "클투두.lnk"
 $sh = New-Object -ComObject WScript.Shell
 $s = $sh.CreateShortcut($lnk)
 $s.TargetPath = $pyw
-$s.Arguments = '"' + (Join-Path $bin "cltodo.pyw") + '"'
+# --keepalive: 위젯이 비정상으로 꺼지면 다시 켜는 지킴이로 띄움(종료 메뉴로 끄면 그대로 둠, 맥 KeepAlive 와 같게)
+$s.Arguments = '"' + (Join-Path $bin "cltodo.pyw") + '" --keepalive'
 $s.WorkingDirectory = $bin
 $s.Description = "클투두 — 떠 있는 할일 창"
 $s.Save()
