@@ -8,7 +8,8 @@
 #                          ~\.claude(또는 CLAUDE_CONFIG_DIR) 안(하위 폴더 포함)이나 진짜 ~\.claude.json 을 가리키면 멈춤
 #   경로 인자의 상대 경로는 지금 PowerShell 위치(cd) 기준
 # Claude 연결(훅)을 끄지 못하면 프로그램 폴더(bin)를 남긴다 — 훅이 가리키는 파일이 없어지면 Claude Code 가 메시지마다 오류를 내거나 막힐 수 있어서.
-# 지우는 순서: 위젯 끄기 → 바로 가기(시작 메뉴·시작프로그램) → Claude 연결 끄기 → bin·앱 목록 항목·%LOCALAPPDATA%\ClTodo(get.ps1 이 받은 코드)
+# 지우는 순서: 위젯 끄기 → 바로 가기(시작 메뉴·시작프로그램) → Claude 연결 끄기 → bin(·bin.new·bin.old·bin.old.ok)·앱 목록 항목·
+#   %LOCALAPPDATA%\ClTodo(get.ps1 이 받은 코드)
 [CmdletBinding()]   # 모르는 옵션(오타)이면 아무것도 안 하고 멈춤 — 오타 난 -TestRoot 로 진짜 설치를 지우지 않게
 param([switch]$All, [switch]$Pause, [ValidateNotNullOrEmpty()][string]$TestRoot, [ValidateNotNullOrEmpty()][string]$ClaudeSettings)
 $ErrorActionPreference = "Stop"
@@ -299,8 +300,9 @@ if ($claudeOk) {
     if ($All) {
         Remove-Item -LiteralPath $support -Recurse -Force -ErrorAction SilentlyContinue
     } else {
-        # 프로그램이 만든 것만 지운다. 할일·설정·기록(debug.log 등)은 남김
-        foreach ($n in "bin", "bin.new", "bin.old", "claude", "widget.lock", "ui.json", "show.signal", "cltodo.ico") {
+        # 프로그램이 만든 것만 지운다. 할일·설정·기록(debug.log 등)은 남김.
+        # bin.old.ok = 설치기가 bin.old 를 다 만들었다는 표시(bin.old 보다 먼저 — bin.old 가 덜 지워져도 다음 설치가 백업으로 쓰지 않게)
+        foreach ($n in "bin", "bin.new", "bin.old.ok", "bin.old", "claude", "widget.lock", "ui.json", "show.signal", "cltodo.ico") {
             Remove-Item -LiteralPath (Join-Path $support $n) -Recurse -Force -ErrorAction SilentlyContinue
         }
         Get-ChildItem -LiteralPath $support -Filter "tray-*.ico" -File -ErrorAction SilentlyContinue |

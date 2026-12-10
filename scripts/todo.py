@@ -133,6 +133,52 @@ def is_offline(e):
     return off
 
 
+def _real(path):
+    """링크(심볼릭 링크·정션)를 따라간 실제 경로 — 저장할 때 링크 자리를 일반 파일로 바꾸지 않게.
+    드물게 realpath 가 못 따라가 OSError 면(일부 가상·네트워크 드라이브) 예전처럼 그 경로 그대로."""
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return path
+
+
+def _no_link_dir(link, target):
+    """링크(link)가 가리키는 곳(target)의 폴더가 없으면(끊긴 링크) 새로 만들지 않고 FileNotFoundError.
+    오류 글(명령의 「[Errno 2] …」·위젯 알림의 strerror 둘 다)에는 임시 파일 이름이 아니라 링크와 그 대상이 나오게"""
+    if not os.path.isdir(os.path.dirname(target)):
+        raise FileNotFoundError(errno.ENOENT, f"링크가 가리키는 폴더가 없어요: {link} → {target}"
+                                " (동기화 폴더가 아직 안 붙었거나 옮겨졌는지 확인해 주세요)")
+
+
+def _persistent_home():
+    """윈도우 영구 환경 변수 HOME(HKCU 의 Environment 가 먼저, 없으면 시스템) — 없거나 비었으면 None. 레지스트리는 읽기만.
+    영구로 둔 HOME 은 위젯(탐색기·WMI 로 뜸)·Git Bash·PowerShell 이 모두 같은 값으로 받는다(위젯 persistent_env 와 같은 규칙)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    places = ((winreg.HKEY_CURRENT_USER, r"Environment"),
+              (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+    for hive, sub in places:
+        try:
+            with winreg.OpenKey(hive, sub) as k:
+                v, kind = winreg.QueryValueEx(k, "HOME")
+        except OSError:
+            continue
+        v = str(v)
+        if kind == winreg.REG_EXPAND_SZ:
+            v = os.path.expandvars(v)
+        return v.strip() or None
+    return None
+
+
+def _home_var():
+    """윈도우 config "data" 의 %HOME% 값. 영구 환경 변수 HOME 이 있으면 그 값(모든 프로그램이 같게 받음),
+    없으면 사용자 폴더(~ — Git Bash 가 HOME 이 없을 때 쓰는 기본값). 지금 프로세스의 HOME 은 보지 않는다:
+    영구로 두지 않은 HOME 은 Git Bash(Claude 훅·Bash 도구)에만 있어 위젯·PowerShell 과 서로 다른 파일을 쓰게 된다."""
+    return _persistent_home() or os.path.expanduser("~")
+
+
 def _sync(f):
     """바꿔치기 전에 내용을 디스크까지 내린다(직후에 전원이 나가도 비거나 깨진 파일이 남지 않게). 못 하는 드라이브면 넘어간다."""
     f.flush()
@@ -167,6 +213,7 @@ def read_config():
     """config.json → dict(없으면 {}). BOM(utf-8·utf-16)이 붙어 있어도 읽는다.
     "data" 는 ~ 를 풀고, 윈도우는 %변수% 도 푼다(맥은 위젯(Swift)과 같게 ~ 만). $변수 는 풀지 않는다 — 셸마다 값이 달라서
     (윈도우 HOME 은 Git Bash 에만 있음) 훅·명령과 위젯이 서로 다른 파일을 쓰게 된다.
+    같은 까닭으로 윈도우 %HOME% 은 지금 프로세스의 환경변수가 아니라 영구 환경 변수 HOME(있으면)이나 사용자 폴더(~)로 푼다(_home_var).
     그 뒤 절대 경로가 아니면 빼고 알린다(실행한 폴더마다 다른 파일을 쓰지 않게).
     못 읽으면 {} 를 돌려주고 이유를 CONFIG_PROBLEM 에 두고 stderr 에 알린다."""
     global CONFIG_PROBLEM
@@ -186,14 +233,18 @@ def read_config():
     if data:
         q = os.path.expanduser(data) if isinstance(data, str) else ""
         if os.name == "nt":   # %APPDATA%·%USERPROFILE%·%OneDrive% 처럼 어디서 돌아도 같은 값. 모르는 변수는 그대로(→ 아래 경고)
-            q = re.sub(r"%([^%]+)%", lambda m: os.environ.get(m[1], m[0]), q)
+            # %HOME% 만은 영구 HOME(있으면)이나 사용자 폴더로: 영구가 아닌 HOME 은 Git Bash(Claude 훅·Bash 도구)에만 있어
+            # os.environ 으로 풀면 위젯·PowerShell 은 못 풀고 기본 위치를 써서 서로 다른 파일을 쓰게 된다
+            q = re.sub(r"%([^%]+)%", lambda m: _home_var() if m[1].upper() == "HOME"
+                       else os.environ.get(m[1], m[0]), q)
         if q and os.path.isabs(q):
             c["data"] = q
         else:
             c.pop("data", None)
             CONFIG_PROBLEM = f'config.json 의 "data" 는 절대 경로여야 해요({data}) — 기본 위치를 써요'
-            if isinstance(data, str) and "$" in data:
-                CONFIG_PROBLEM += " ($변수는 풀지 않아요 — " + ("~ 나 %변수% 를" if os.name == "nt" else "~ 를") + " 쓰세요)"
+            if isinstance(data, str) and "$" in data:   # 어디서 돌아도 같은 값으로 풀리는 이름을 박아 적는다
+                CONFIG_PROBLEM += (" ($변수는 풀지 않아요 — "
+                                   + ("~ 나 %USERPROFILE%·%APPDATA% 를" if os.name == "nt" else "~ 를") + " 쓰세요)")
             _tell(CONFIG_PROBLEM)
     return c
 
@@ -308,18 +359,22 @@ def load(missing_ok=True):
 
 
 def save(d):
-    """같은 폴더의 임시 파일에 다 쓴 뒤 한 번에 바꿔치기. 끝내 못 바꾸면 임시 파일을 지우고 OSError 를 그대로 올린다."""
+    """같은 폴더의 임시 파일에 다 쓴 뒤 한 번에 바꿔치기. 끝내 못 바꾸면 임시 파일을 지우고 OSError 를 그대로 올린다.
+    데이터 파일이 링크(동기화 폴더의 파일을 가리킴 등)면 링크 대상에 쓴다 — 링크 자리를 일반 파일로 바꿔 버리면
+    대상(동기화 쪽)은 더 안 바뀐다. 임시 파일도 대상 옆. 대상 폴더가 없으면(끊긴 링크) 만들지 않고 OSError."""
     import tempfile
-    folder = os.path.dirname(DATA)
-    os.makedirs(folder, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".todos-", suffix=".json")
+    os.makedirs(os.path.dirname(DATA), exist_ok=True)   # 데이터 자리(링크면 링크가 있는 폴더) — 잠금(.todos.lock)도 여기
+    target = _real(DATA)
+    if target != DATA:
+        _no_link_dir(DATA, target)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), prefix=".todos-", suffix=".json")
     done = False
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False, indent=2)
             f.write("\n")
             _sync(f)
-        replace_file(tmp, DATA)   # 한 번에 바꿔치기 → 위젯이 반쯤 쓴 파일을 읽을 일이 없다
+        replace_file(tmp, target)   # 한 번에 바꿔치기 → 위젯이 반쯤 쓴 파일을 읽을 일이 없다
         done = True
     finally:
         if not done:              # 할일 전체 사본(.todos-*.json)을 남기지 않는다
@@ -571,8 +626,11 @@ def cmd_import(a):
 
 def config_update(**kw):
     """config.json 의 몇 칸만 고친다(다른 칸은 쓰인 그대로).
-    못 읽는 파일이면 덮어쓰지 않는다: config.json.bak-<시각> 사본을 남기고 ConfigError."""
-    p = os.path.join(SUPPORT, "config.json")
+    못 읽는 파일이면 덮어쓰지 않는다: config.json.bak-<시각> 사본을 남기고 ConfigError.
+    config.json 이 링크(dotfiles 등)면 링크 대상을 고친다(임시 파일·사본도 대상 옆 — claude_setup.save 와 같게).
+    대상 폴더가 없으면(끊긴 링크) 만들지 않고 OSError."""
+    link = os.path.join(SUPPORT, "config.json")
+    p = _real(link)
     c = {}
     try:
         raw = read_bytes(p)
@@ -590,6 +648,8 @@ def config_update(**kw):
             raise ConfigError(f"config.json 을 못 읽어서 고치지 않았어요({_why(e)}). 고친 뒤 다시 해 주세요 — 사본: {bak}") from e
     c.update(kw)
     os.makedirs(SUPPORT, exist_ok=True)
+    if p != link:
+        _no_link_dir(link, p)
     tmp = p + ".tmp"
     done = False
     try:

@@ -367,7 +367,7 @@ def main():
         on = {ev for ev, _ in found}
         hooks = "on" if len(on) == len(EVENTS) else "off" if not found else "partial"
         old = any(WRAP_MARK not in c for _, c in found)   # 스크립트가 없으면 코드 2(프롬프트 막힘)로 끝나는 모양
-        if a.json:   # 설치 스크립트용(install.ps1·uninstall.ps1): 한 줄
+        if a.json:   # 설치 스크립트용(install.ps1·uninstall.ps1·맥 install.sh): 한 줄
             print(json.dumps({"hooks": hooks, "hooks_old_shape": old,
                               "allow": allow_state(d, todo, pick_python(a.python, d))}, separators=(",", ":")))
             return

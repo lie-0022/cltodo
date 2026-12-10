@@ -443,7 +443,7 @@ def user_notification_state():
     """윈도우 알림 상태(SHQueryUserNotificationState): 5 = 보통(알림 받음), 2 = 전체 화면 앱(작업 표시줄이 없거나 답이 없어도 2),
     3 = D3D 전체 화면, 4 = 발표 설정, 6 = 첫 로그인 뒤 조용한 시간(QUNS_QUIET_TIME), 7 = 스토어 앱, 1 = 화면 잠김 등. 모르면 0.
     탐색기 작업 표시줄에 보내는 동기 메시지라 탐색기가 바쁘면 최대 7초 멈춘다 — 자주 부르지 말 것(전체 화면 확인은
-    fullscreen_app_beside 가 앞 창이 정말 모니터를 다 덮을 때만 부른다)"""
+    fullscreen_app_beside 가 앞 창이 정말 모니터를 다 덮는 전체 화면 모양일 때만 부른다 — 제목 줄 있는 최대화 창은 빼고)"""
     if not WIN:
         return 0
     try:
@@ -629,17 +629,46 @@ def widget_running():
 
 def open_stderr_log():
     """위젯 stderr 를 받을 파일(200KB 넘으면 stderr.log.1 로 넘기고 새로 — 못 넘기면 비우고 새로).
-    (파일, 이번 판이 시작하는 자리). 못 열면 (None, 0)"""
+    (파일, 이번 판이 시작하는 자리). 못 열면 (None, None) — 그 판 stderr 는 버려지므로 지킴이는 파일 꼬리를 옮기지 않는다
+    (예전엔 (None, 0)이라 며칠 전 판의 오류 글을 이번 충돌의 것처럼 debug.log 에 옮겼다 — 12/10 2차)"""
+    f = None
     try:
         os.makedirs(core.SUPPORT, exist_ok=True)
         rotate_log(STDERR_LOG, 200_000)
         big = os.path.exists(STDERR_LOG) and os.path.getsize(STDERR_LOG) > 200_000
         f = open(STDERR_LOG, "wb" if big else "ab")
-        f.write((dt.datetime.now().strftime("%m-%d %H:%M:%S") + " 지킴이가 위젯을 켬\n").encode("utf-8"))
+        f.write((dt.datetime.now().strftime("%m-%d %H:%M:%S") + STDERR_MARK).encode("utf-8"))
         f.flush()
         return f, f.tell()
     except OSError:
-        return None, 0
+        if f is not None:            # 열었는데 쓰기가 실패함 → 닫고 없는 것으로
+            try:
+                f.close()
+            except OSError:
+                pass
+        return None, None
+
+
+STDERR_MARK = " 지킴이가 위젯을 켬\n"     # open_stderr_log 가 판마다 앞에 쓰는 줄(앞에 「월-일 시:분:초」 14자)
+
+
+def drop_stderr_mark(f, start):
+    """위젯을 못 띄움(Popen 오류) → open_stderr_log 가 방금 쓴 「지킴이가 위젯을 켬」 줄을 지운다.
+    실제로 안 켰는데 그 줄이 남으면, 계속 못 띄울 때 stderr.log 에 「켬」 줄만 쌓여 진단을 헷갈리게 한다(12/10 2차 R3 검증)"""
+    if f is None or start is None:
+        return
+    mark = STDERR_MARK.encode("utf-8")
+    n = len("00-00 00:00:00".encode("utf-8")) + len(mark)
+    try:
+        if start < n:
+            return
+        with open(STDERR_LOG, "rb") as r:     # 그 사이 누가 더 썼으면(다른 지킴이 등) 남의 글을 자르지 않게 확인
+            r.seek(start - n)
+            tail = r.read()
+        if len(tail) == n and tail.endswith(mark):
+            f.truncate(start - n)
+    except OSError:
+        pass                         # 못 지워도 지킴이는 그대로(그 줄 하나가 남을 뿐)
 
 
 def log_tail(path, start, n=6):
@@ -735,7 +764,8 @@ def session_only_env(env=None, reg=None):
 def keepalive(cmd=None):
     """윈도우 자동 실행용 지킴이. 위젯을 자식으로 띄우고, 비정상으로 끝나면 다시 띄운다.
     맥 LaunchAgent 의 KeepAlive(SuccessfulExit=false)와 같은 규칙: 메뉴로 끄거나 이미 떠 있어서 끝나면(코드 0) 그대로 둔다.
-    계속 죽으면 포기하지 않고 쉬는 시간을 늘린다(5분 안에 5번 → 5분 쉼, 또 그러면 30분씩). 윈도우가 꺼지는 중이면 다시 안 켬.
+    계속 죽으면 포기하지 않고 쉬는 시간을 늘린다(5분 안에 5번 → 5분 쉼, 또 그러면 30분씩). 위젯을 못 띄워도(Popen 오류)
+    끝내지 않고 같은 쉼 규칙으로 다시 해 본다(기록은 「위젯을 못 띄움 (…) → N초 뒤 다시 해 봄」). 윈도우가 꺼지는 중이면 다시 안 켬.
     기록: debug.log(「지킴이:」 줄) · crash.log(끝날 때마다 한 줄) · stderr.log(위젯이 stderr 로 낸 것).
     cmd 는 시험용(위젯 대신 띄울 명령)."""
     import subprocess
@@ -769,36 +799,50 @@ def keepalive(cmd=None):
         first = False
         started = time.monotonic()               # 시계가 바뀌어도 돈 시간·5분 창이 틀어지지 않게(쉼 계산은 모두 monotonic)
         err, start = open_stderr_log()
+        p = spawn_err = None
         try:
             p = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=err or subprocess.DEVNULL)
         except OSError as e:
-            dlog(f"지킴이: 위젯을 못 띄움 ({e})")
-            return 1
+            # 못 띄움(메모리·데스크톱 힙 부족, 백신이 잠깐 막음 등 잠깐 실패일 수 있음) → 끝내지 않고 죽음과 같은 쉼 규칙으로 다시.
+            # 예전엔 여기서 끝나 다음 로그인까지 위젯이 없었다(12/10 2차)
+            spawn_err = e
+            drop_stderr_mark(err, start)         # 안 켰으니 stderr.log 의 「지킴이가 위젯을 켬」 줄도 지운다
         finally:
             if err:
                 err.close()
-        code = p.wait()
-        ran = int(time.monotonic() - started)
-        crash_note(f"지킴이: pid {p.pid} 끝남 코드 {exit_name(code)} ({ran}초 돌았음)")
-        if code == 0:
-            dlog("지킴이: 위젯이 스스로 끝남(종료 메뉴·이미 떠 있음) → 다시 안 켬")
+        if p is not None:
+            code = p.wait()
+            ran = int(time.monotonic() - started)
+            crash_note(f"지킴이: pid {p.pid} 끝남 코드 {exit_name(code)} ({ran}초 돌았음)")
+            if code == 0:
+                dlog("지킴이: 위젯이 스스로 끝남(종료 메뉴·이미 떠 있음) → 다시 안 켬")
+                return 0
+            if shutting_down():
+                dlog(f"지킴이: 윈도우가 꺼지는 중(코드 {exit_name(code)}) → 다시 안 켬")
+                return 0
+            if ran >= 600:                      # 10분 넘게 잘 돌았으면 처음부터 다시 센다
+                deaths, stage = [], 0
+        elif shutting_down():                   # pid 가 없으니 crash.log 「끝남」 줄은 없다
+            dlog(f"지킴이: 위젯을 못 띄움 ({spawn_err}) — 윈도우가 꺼지는 중 → 다시 안 켬")
             return 0
-        if shutting_down():
-            dlog(f"지킴이: 윈도우가 꺼지는 중(코드 {exit_name(code)}) → 다시 안 켬")
-            return 0
-        if ran >= 600:                          # 10분 넘게 잘 돌았으면 처음부터 다시 센다
-            deaths, stage = [], 0
         now = time.monotonic()
         deaths = [t for t in deaths if now - t < 300] + [now]
-        if len(deaths) >= 5:                    # 계속 죽음 → 쉬는 시간을 늘린다(맥 launchd 처럼 포기하지는 않음)
+        if len(deaths) >= 5:                    # 계속 죽음(못 띄움 포함) → 쉬는 시간을 늘린다(맥 launchd 처럼 포기하지는 않음)
             rest, stage, deaths = (300 if stage == 0 else 1800), stage + 1, []
             when = f"{rest // 60}분 쉬고 다시 켬 (5분 안에 5번 죽음)"
         else:
             rest, when = 3, f"3초 뒤 다시 켬 (5분 안에 {len(deaths)}번째)"
-        dlog(f"지킴이: 위젯이 비정상 종료(코드 {exit_name(code)}, {ran}초 돌았음) → {when}")
-        for line in log_tail(STDERR_LOG, start):
-            dlog("  stderr: " + line)
+        if p is None:
+            # 「위젯이 비정상 종료(」라고 적지 않는다 — install.ps1 Wait-Running 이 그 줄을 「켜지자마자 꺼지기를 되풀이」로 읽는다
+            dlog(f"지킴이: 위젯을 못 띄움 ({spawn_err}) → {rest}초 뒤 다시 해 봄")
+        else:
+            dlog(f"지킴이: 위젯이 비정상 종료(코드 {exit_name(code)}, {ran}초 돌았음) → {when}")
+            if start is None:                   # stderr.log 를 못 열어 이번 판 stderr 는 버려졌다 — 예전 판 꼬리를 옮기지 않는다
+                dlog("  stderr: (stderr.log 를 못 열어 이번 판 stderr 는 없음)")
+            else:
+                for line in log_tail(STDERR_LOG, start):
+                    dlog("  stderr: " + line)
         if not rest_for(rest):
             dlog("지킴이: 쉬는 동안 윈도우가 꺼지기 시작 → 다시 안 켬")
             return 0
@@ -808,7 +852,7 @@ _MON = None
 
 
 def _mon_api():
-    """모니터 조회에 쓸 윈도우 함수(형은 한 번만 정한다)"""
+    """모니터·앞 창 조회에 쓸 윈도우 함수(형은 한 번만 정한다 — HWND 등은 c_void_p 라 64비트 창 번호도 그대로)"""
     global _MON
     if _MON is None:
         import ctypes
@@ -832,6 +876,16 @@ def _mon_api():
         u.GetWindowRect.restype = W.BOOL
         u.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
         u.GetWindowThreadProcessId.restype = W.DWORD
+        u.GetWindowLongW.argtypes = [W.HWND, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.IsZoomed.argtypes = [W.HWND]
+        u.IsZoomed.restype = W.BOOL
+        u.IsWindow.argtypes = [W.HWND]
+        u.IsWindow.restype = W.BOOL
+        u.GetParent.argtypes = [W.HWND]
+        u.GetParent.restype = W.HWND
+        u.SetForegroundWindow.argtypes = [W.HWND]
+        u.SetForegroundWindow.restype = W.BOOL
         _MON = types.SimpleNamespace(ct=ctypes, W=W, u=u, MI=MONITORINFO)
     return _MON
 
@@ -872,11 +926,13 @@ def monitor_work_area(x, y, w, h):
 
 
 NOT_FULLSCREEN_CLASSES = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "#32769")   # 바탕 화면·작업 표시줄
+WS_POPUP, WS_CAPTION, WS_OVERLAPPEDWINDOW = 0x80000000, 0x00C00000, 0x00CF0000     # 창 스타일(GWL_STYLE)
 
 
 def _fg_info():
-    """(윈도우) 앞 창 정보 dict(hwnd, cls 클래스 이름, ours 우리 프로세스 창인지, rect 창 사각형, mon 모니터, mon_rect 그 모니터 전체).
-    앞 창이 없으면 None. 모두 이 프로세스 안에서 끝나는 호출이다(다른 프로그램에 메시지를 보내지 않음)"""
+    """(윈도우) 앞 창 정보 dict(hwnd, cls 클래스 이름, ours 우리 프로세스 창인지, rect 창 사각형, mon 모니터, mon_rect 그 모니터 전체,
+    style 창 스타일(GWL_STYLE, 32비트 부호 없는 값), zoomed 최대화됐는지(IsZoomed)). 앞 창이 없으면 None.
+    모두 이 프로세스 안에서 끝나는 호출이다(창 데이터를 읽기만 하고 다른 프로그램에 메시지를 보내지 않음)"""
     m = _mon_api()
     fg = m.u.GetForegroundWindow()
     if not fg:
@@ -893,13 +949,20 @@ def _fg_info():
     mr = None
     if hm and m.u.GetMonitorInfoW(hm, m.ct.byref(mi)):
         mr = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
-    return dict(hwnd=fg, cls=buf.value, ours=pid.value == os.getpid(), rect=rect, mon=hm, mon_rect=mr)
+    style = m.u.GetWindowLongW(fg, -16) & 0xFFFFFFFF          # GWL_STYLE
+    return dict(hwnd=fg, cls=buf.value, ours=pid.value == os.getpid(), rect=rect, mon=hm, mon_rect=mr,
+                style=style, zoomed=bool(m.u.IsZoomed(fg)))
 
 
 def looks_fullscreen(info, pet_mon):
     """(계산만) 앞 창(_fg_info)이 캐릭터 모니터(pet_mon)를 다 덮은 전체 화면 창으로 보이는지.
-    바탕 화면·작업 표시줄·우리 창이면 아님. 창 ∩ 모니터 == 모니터(창이 모니터 전체를 덮음)이고 같은 모니터일 때만 True"""
+    바탕 화면·작업 표시줄·우리 창이면 아님. 제목 줄 있는 최대화 창(zoomed 이고 WS_CAPTION)도 아님 — 작업 표시줄 자리가 없는
+    모니터(자동 숨김·작업 표시줄을 안 둔 둘째 모니터)에서는 보통 최대화 창도 테두리만큼(±8px) 넘쳐 모니터를 다 덮는다(12/10 2차).
+    WS_POPUP 경계 없는 창(게임·F11 브라우저·전체 화면 영상)은 최대화돼 있어도 그대로 후보.
+    창 ∩ 모니터 == 모니터(창이 모니터 전체를 덮음)이고 같은 모니터일 때만 True"""
     if not info or info.get("ours") or info.get("cls") in NOT_FULLSCREEN_CLASSES:
+        return False
+    if info.get("zoomed") and ((info.get("style") or 0) & WS_CAPTION) == WS_CAPTION:
         return False
     r, mr = info.get("rect"), info.get("mon_rect")
     if not r or not mr or not pet_mon or info.get("mon") != pet_mon or mr[2] <= mr[0] or mr[3] <= mr[1]:
@@ -909,8 +972,9 @@ def looks_fullscreen(info, pet_mon):
 
 def fullscreen_app_beside(x, y, w, h):
     """(윈도우) 창(x,y,w,h)과 같은 모니터에서 전체 화면 앱·게임이 앞 창이면 True. 모르면 None.
-    먼저 이 프로세스 안에서 앞 창이 정말 그 모니터를 다 덮는지 보고(looks_fullscreen), 그럴 때만 탐색기에 알림 상태(2·3)를 묻는다.
-    그래서 「작업 표시줄이 없거나 답이 없어서 2」·발표 설정·다른 모니터의 전체 화면으로는 멈추지 않고,
+    먼저 이 프로세스 안에서 앞 창이 정말 그 모니터를 다 덮는 전체 화면 모양인지 보고(looks_fullscreen — 제목 줄 있는 최대화 창은
+    작업 표시줄 없는 모니터에서 다 덮어도 뺀다), 그럴 때만 탐색기에 알림 상태(2·3)를 묻는다.
+    그래서 「작업 표시줄이 없거나 답이 없어서 2」·발표 설정·다른 모니터의 전체 화면·보통 최대화 창으로는 멈추지 않고,
     탐색기에 보내는 동기 메시지(최대 7초)도 전체 화면처럼 보이는 창이 앞에 있을 때만 간다"""
     if not WIN:
         return False
@@ -1192,6 +1256,48 @@ def win_foreground(w):
         u.SetForegroundWindow.argtypes = [W.HWND]
         u.SetForegroundWindow.restype = W.BOOL
         return bool(u.SetForegroundWindow(u.GetParent(w.winfo_id()) or w.winfo_id()))
+    except Exception:
+        return False
+
+
+def fg_before_menu(w):
+    """(윈도우) 캐릭터 메뉴를 띄우기 직전(win_foreground 전): (w 의 바깥 창, 지금 앞 창 = 쓰던 창). 메뉴가 닫힌 뒤
+    win_give_back 에 넘긴다. 창 번호를 읽기만 한다. 모르면 None"""
+    if not WIN:
+        return None
+    try:
+        m = _mon_api()
+        wid = w.winfo_id()
+        return m.u.GetParent(wid) or wid, m.u.GetForegroundWindow()
+    except Exception:
+        return None
+
+
+def give_back_ok(fg, outer, prev, prev_alive, prev_pid, my_pid):
+    """(계산만) 캐릭터 메뉴가 닫힌 뒤 앞 창을 prev(메뉴 전에 쓰던 창)로 돌려줄지. 지금 앞 창(fg)이 아직 메뉴 때문에 앞으로 만든
+    캐릭터 바깥 창(outer)이고, prev 가 아직 있는(prev_alive = IsWindow) 다른 프로세스(prev_pid ≠ my_pid) 창일 때만.
+    메뉴 명령이 목록을 펴거나 탐색기를 띄워 앞 창이 바뀌었거나, 바깥을 눌러 닫아 그 창이 이미 앞이면 건드리지 않는다"""
+    return (bool(fg) and bool(outer) and bool(prev) and fg == outer and prev != outer and bool(prev_alive)
+            and bool(prev_pid) and prev_pid != my_pid)
+
+
+def win_give_back(outer, prev):
+    """(윈도우) 캐릭터 메뉴가 닫힌 뒤(popup 이 0.2초 뒤 부름): give_back_ok 이면 앞 창을 prev 로 돌려준다.
+    캐릭터 창은 눌러도 앞 창이 안 되는 창(NOACTIVATE)인데 메뉴를 띄우려고 앞 창으로 만든 것이 메뉴가 닫힌 뒤에도 남아,
+    쓰던 창(메모장·게임)의 키보드 포커스를 뺏고 Alt+F4 가 캐릭터로 왔다(12/10 2차). 아직 우리가 앞 창이라 윈도우가 허락한다.
+    돌려줬으면 True"""
+    if not WIN:
+        return False
+    try:
+        m = _mon_api()
+        fg = m.u.GetForegroundWindow()
+        alive = bool(prev) and bool(m.u.IsWindow(prev))
+        pid = m.W.DWORD(0)
+        if alive:
+            m.u.GetWindowThreadProcessId(prev, m.ct.byref(pid))
+        if not give_back_ok(fg, outer, prev, alive, pid.value, os.getpid()):
+            return False
+        return bool(m.u.SetForegroundWindow(prev))
     except Exception:
         return False
 
@@ -1654,7 +1760,8 @@ class Store:
         return True
 
     def _ensure_file(self):
-        """데이터 파일이 없으면 빈 파일을 만든다(처음 켤 때). 위치에 닿지 않으면 만들지 않고 알림만."""
+        """데이터 파일이 없으면 빈 파일을 만든다(처음 켤 때). 위치에 닿지 않으면 만들지 않고 알림만.
+        닿는데 못 만들면 「저장 실패: …」 알림 + offline 으로 두어 tick 의 recover() 가 만들어질 때까지 다시 해 본다."""
         if os.path.exists(self.path):
             return
         if not self.place_ok():
@@ -1670,8 +1777,14 @@ class Store:
             if not self.place_ok():
                 self._go_offline()
             else:
-                self.problem = f"저장 실패: {ex}"
-                dlog(f"데이터 파일 만들기 실패: {ex!r}")
+                # 드라이브는 닿는데 아직 못 만듦(예: G:\ 는 붙었는데 「내 드라이브」 폴더가 늦게 보임) → offline 으로 두어
+                # tick 이 recover() 로 3초마다 다시 만들어 보게 한다. 안 그러면 폴더가 (파일 없이) 나중에 생겨도 파일이 안 생기고
+                # 「저장 실패」 알림이 항목을 고칠 때까지 남는다(12/10 2차 R1 검증). 같은 실패는 기록을 한 번만.
+                text = f"저장 실패: {ex}"
+                if self.problem != text:
+                    dlog(f"데이터 파일 만들기 실패(3초마다 다시 해 봄): {ex!r}")
+                self.problem = text
+                self.offline = True
 
     def reload(self, force=False):
         """파일이 바뀌었으면 다시 읽는다. 화면을 다시 그릴 일이 생기면 True"""
@@ -1756,10 +1869,16 @@ class Store:
         return f"데이터 위치가 폴더예요({self.path}) — {fix}"
 
     def recover(self):
-        """(데이터 위치가 끊겼을 때 tick 이 몇 초마다) 다시 닿으면 파일을 (없으면 만들고) 다시 읽는다. 다시 그릴 일이 생기면 True"""
+        """(데이터 위치가 끊겼을 때 tick 이 몇 초마다) 다시 닿으면 파일을 (없으면 만들고) 다시 읽는다. 다시 그릴 일이 생기면 True.
+        닿으면 곧바로 offline 을 풀고 「데이터 위치(…)」 알림도 지운다: 첫 읽기만 여기서 강제로 하고(파일이 그대로여도 다시 읽어
+        알림이 풀리게), 그 뒤 읽기는 tick 의 보통 reload() 가 stamp 비교·간격(RETRY_GAPS·RETRY_LATE)대로 한다. 읽기가 실패하면
+        알림은 _read_failed 규칙대로. 예전엔 읽기가 실패하면 offline 이 안 풀려 3초마다 강제로 다시 읽었다(간격 무시 — 12/10 2차)"""
         if not self.place_ok():
             return False
         before = self.problem
+        self.offline = False
+        if self.problem and self.problem.startswith("데이터 위치("):
+            self.problem = None
         self._ensure_file()
         return self.reload(force=True) or self.problem != before
 
@@ -1870,6 +1989,8 @@ class App:
     _ed_span = None          # 그린 편집 칸의 (위, 아래) 캔버스 y(위아래 여백 포함)
     _fake_popup = False      # 시험: 메뉴를 띄우지 않고 항목 글만 last_popup 에
     last_popup = None
+    _give_back_job = None    # 캐릭터 메뉴가 닫힌 뒤 앞 창을 쓰던 창으로 돌려줄 예약(popup)
+    _give_back_args = None   # 그 예약의 (캐릭터 바깥 창, 쓰던 창)
     _update_pos = 0          # 「업데이트」를 누른 때의 debug.log 크기(그 뒤에 붙은 결과 줄만 본다)
     _update_watch = None     # 띄운 get.ps1 지켜보기 dict(h 핸들, pid, pos, until·next = monotonic) — tick 이 2초마다
     _boot_watch = None       # 켠 뒤 2분: 메뉴 「업데이트」로 다시 켜졌으면 설치가 남기는 결과 줄을 한 번 알린다
@@ -2926,6 +3047,7 @@ class App:
         old = self.mode
         if m == old:
             return
+        self._cancel_give_back()             # 캐릭터 메뉴에서 모드를 바꿈 → 펴진 창이 앞 창으로 남게(쓰던 창으로 돌려주지 않음)
         x, y, w, h = self.geo()
         L, T, R, B = self.work_area(x, y, w, h)
         right = x + w / 2 > (L + R) / 2     # 모니터 오른쪽 반에 있으면 오른쪽 위를 붙잡고 줄이고 편다
@@ -3033,8 +3155,7 @@ class App:
         cv.bind("<Button-1>", self._pet_down)
         cv.bind("<B1-Motion>", self._pet_move)
         cv.bind("<ButtonRelease-1>", self._pet_up)
-        cv.bind("<Motion>", lambda e: self.tip.want(
-            cv, "\n".join("· " + i.get("title", "") for i in self.store.urgent()) or "눌러서 펴기", e.x_root, e.y_root))
+        cv.bind("<Motion>", lambda e: self.tip.want(cv, self.pet_tip(), e.x_root, e.y_root))
         cv.bind("<Leave>", lambda e: self.tip.hide())
         cv.bind("<Button-3>", self._pet_rclick)
         return cv
@@ -3395,9 +3516,9 @@ class App:
             es = [("위젯 숨기기 (알림 영역 아이콘으로 다시 보기)", a.toggle_visible), None]
         else:
             es = []
+        # 첫 모드 항목: 동작도 라벨과 같은 판단(comp)을 쓴다 — 예전엔 캐릭터·돌아갈 곳=접힘에서 「펴기 (전체 보기)」가 접힘으로 폈다(12/10 2차)
         es += [("펴기 (전체 보기)" if comp else "접기 (오늘·밀린 것만)",
-                lambda: a.set_mode("full" if (a.mode == "compact" or (a.mode == "mini" and a.base == "compact"))
-                                   else "compact")),
+                lambda c=comp: a.set_mode("full" if c else "compact")),
                ("바 펴기" if a.mode == "mini" else "바로 줄이기 (맨 위 한 줄만)",
                 lambda: a.set_mode(a.base if a.mode == "mini" else "mini")),
                ("캐릭터 펴기 (전체 보기)" if a.mode == "pet" else "캐릭터로 줄이기 (가장 작게)",
@@ -3434,15 +3555,44 @@ class App:
     def popup(self, m, x, y, owner=None):
         """메뉴 m 을 (x, y)에 띄운다(사람이 닫을 때까지 여기서 멈춤). owner: 눌러도 앞 창이 안 되는 창(캐릭터)에서 띄우면
         먼저 그 창을 앞 창으로 — 그래야 메뉴 밖을 누르면 메뉴가 닫힌다(알림 영역 메뉴와 같은 윈도우 규칙).
+        그때 쓰던 창을 기억해 두고, 메뉴가 닫힌 뒤 고른 명령이 돌 틈(0.2초)을 주고 캐릭터 창이 아직 앞 창이면 쓰던 창으로 돌려준다
+        (win_give_back — Esc·투명도처럼 캐릭터가 그대로인 항목. 목록을 펴거나 바깥을 눌러 앞 창이 바뀌었으면 그대로).
+        목록 창(전체·접힘·바)은 누르면 앞 창이 되는 보통 창이라(편집에 키보드가 필요) 메뉴 전에 이미 앞 창 → 돌려주지 않는다(12/10 실기).
         시험(_fake_popup)에서는 띄우지 않고 항목 글만 last_popup 에 남긴다"""
         if self._fake_popup:
             end = m.index("end")
             self.last_popup = [] if end is None else [m.entrycget(i, "label") for i in range(end + 1)
                                                       if m.type(i) not in ("separator", "tearoff")]
             return
+        back = None
         if owner is not None:
+            back = fg_before_menu(owner)
+            old = self._cancel_give_back()       # 앞 메뉴가 닫힌 지 0.2초 안에 다시 띄움(메뉴가 열린 채 캐릭터를 또 오른쪽 클릭 등):
+            if back and old and back[1] == back[0]:   # 지금 앞 창은 캐릭터 자신 → 그때 기억한 쓰던 창을 이어 쓴다
+                back = (back[0], old[1])          # (안 거두면 새 메뉴가 열려 있는 동안 돌려주기가 돌아 메뉴가 닫힌다)
             win_foreground(owner)
         m.tk_popup(int(x), int(y))
+        if back and back[1]:
+            self._give_back_args = back
+            self._give_back_job = self.root.after(200, self._give_back)
+
+    def _give_back(self):
+        """(popup 이 0.2초 뒤) 캐릭터 메뉴가 닫혔음 → 캐릭터 창이 아직 앞 창이면 쓰던 창으로(win_give_back)"""
+        back, self._give_back_job, self._give_back_args = self._give_back_args, None, None
+        if back and win_give_back(*back):
+            dlog("캐릭터 메뉴가 닫힘 → 앞 창을 쓰던 창으로 돌려줌")
+
+    def _cancel_give_back(self):
+        """앞 창 돌려주기 예약을 거둔다(목록을 펴거나 탐색기처럼 새 창을 띄우는 명령 — 그 창이 0.2초 안에 앞으로 안 와도 그대로).
+        거둔 예약의 (캐릭터 바깥 창, 쓰던 창) 또는 None"""
+        job, back = self._give_back_job, self._give_back_args
+        self._give_back_job = self._give_back_args = None
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        return back if job else None
 
     def set_style(self, v):
         """모양: round(둥글게, 맥 기본) / square(네모 · 개발자 도구). 다음에 켤 때도 기억"""
@@ -3512,8 +3662,8 @@ class App:
         us = self._update_state
         if us not in (None, "busy"):             # 「업데이트」를 띄운 결과(다른 스레드가 남김)
             self._update_state = None
-            if us == "fail":
-                self.flash("업데이트를 못 띄웠어요 — 잠시 뒤 다시 해 주세요")
+            if us == "fail":                     # get.ps1 이 아예 못 돎 → 토스트도 없다(위젯만 앎)
+                self.flash("업데이트를 못 띄웠어요 — 잠시 뒤 다시 해 주세요", balloon=True)
                 changed = True
             else:
                 pid, h = us
@@ -3552,15 +3702,17 @@ class App:
             close_handle(w["h"])
         self._update_quiet = 0.0
         out = update_outcome(line, alive=True)
+        own = False                                         # 위젯만 아는 실패(결과 줄 없이 끝남 — get.ps1·install.ps1 토스트도 없음)
         if out is None and code not in (None, 0):
             out = (f"업데이트 실패: 알 수 없는 이유(코드 {code}) — update.log 를 봐 주세요", True)
+            own = True
         why = f"끝남(코드 {code})" if code is not None else ("결과 줄이 생김" if line else "10분이 지나 그만 봄")
         dlog(f"업데이트 지켜보기: pid {w['pid']} {why} · 결과 줄 {'있음' if line else '없음'}")
         busy = bool(self._notice and self._notice[0] == self.UPDATING)
         if busy:
             self._notice = None
         if out:
-            self.flash(out[0], secs=15, warn=out[1])
+            self.flash(out[0], secs=15, warn=out[1], balloon=own)
         return busy or bool(out)
 
     def _watch_boot(self):
@@ -3582,10 +3734,32 @@ class App:
         self.flash(out[0], secs=15 if out[1] else 8, warn=out[1])
         return True
 
-    def flash(self, text, secs=4.0, warn=True):
-        """머리줄 아래에 잠깐(secs 초) 보이는 알림. 데이터 쪽 알림(store.problem)보다 먼저 보인다. 그리기는 부른 쪽이 한다."""
+    def flash(self, text, secs=4.0, warn=True, balloon=False):
+        """머리줄 아래에 잠깐(secs 초) 보이는 알림. 데이터 쪽 알림(store.problem)보다 먼저 보인다. 그리기는 부른 쪽이 한다.
+        캐릭터 모드·숨김이면 머리줄이 안 보이므로(캐릭터에 마우스를 올리면 설명 풍선 첫 줄에 보임 — pet_tip),
+        balloon=True(위젯만 아는 업데이트 실패 — get.ps1·install.ps1 이 토스트로 알리지 못한 것)면 알림 영역 풍선으로도 한 번 보낸다
+        (Shell_NotifyIcon 알림이라 포커스를 뺏지 않고, 방해 금지·조용한 시간은 윈도우가 지킨다)"""
         self._notice = (text, time.time() + secs, warn)
         dlog(f"알림: {text}")
+        if balloon and self.tray and not self.selftest and self.list_hidden():
+            if self.tray.balloon("클투두", text):
+                dlog("알림 영역 풍선으로도 보냄(목록 창이 안 보임)")
+
+    def list_hidden(self):
+        """목록 창(머리줄 알림이 그려지는 곳)이 지금 안 보이는지: 캐릭터 모드이거나 숨김(알림 영역 아이콘으로 숨김 등)"""
+        if self.mode == "pet":
+            return True
+        try:
+            return self.root.state() == "withdrawn"
+        except tk.TclError:
+            return True
+
+    def pet_tip(self):
+        """캐릭터 설명 풍선 글: 머리줄 알림(banner — 「받는 중」·업데이트 실패·데이터 알림)이 있으면 첫 줄에, 그 밑에 급한 일 제목들
+        (없으면 「눌러서 펴기」). 캐릭터 모드에서는 머리줄이 안 보여 알림이 어디에도 안 보였다(12/10 2차)"""
+        body = "\n".join("· " + i.get("title", "") for i in self.store.urgent()) or "눌러서 펴기"
+        ban = self.banner()
+        return f"{ban[0]}\n{body}" if ban else body
 
     def banner(self):
         """머리줄 아래 알림 (글, 빨간색?) 또는 None — 잠깐 알림 → 데이터 쪽 알림 → 설정 파일 문제 순"""
@@ -3609,6 +3783,7 @@ class App:
 
     def open_folder(self):
         """데이터 파일을 탐색기에서 골라 둔 채로 연다(맥 「데이터 파일 보기」와 같게)"""
+        self._cancel_give_back()     # 캐릭터 메뉴에서 눌렀으면 앞 창을 돌려주지 않는다(탐색기 창이 앞으로 와야 함)
         try:
             import subprocess
             if WIN:
@@ -3657,7 +3832,8 @@ class App:
     def _check_fullscreen(self):
         """(윈도우) 캐릭터와 같은 모니터에서 전체 화면 앱·게임이 앞에 있으면 캐릭터 움직임만 멈춘다(그림은 그대로 —
         창은 숨기지 않는다: 맥과 같게 늘 위). 다른 모니터·창 모드 게임이면 그대로 움직인다.
-        전체 화면 판정은 fullscreen_app_beside(앞 창이 그 모니터를 다 덮을 때만 탐색기에 물음). 캐릭터 창이 안 보이면 건너뛴다"""
+        전체 화면 판정은 fullscreen_app_beside(앞 창이 그 모니터를 다 덮는 전체 화면 모양일 때만 탐색기에 물음 — 제목 줄 있는
+        최대화 창은 뺌). 캐릭터 창이 안 보이면 건너뛴다"""
         if self.mode != "pet":
             self._pet_paused = False
             return
@@ -4807,6 +4983,23 @@ def selftest():
             app._rclick(rev(app.cv, (bx[0] + bx[2]) / 2, (bx[1] + bx[3]) / 2 - app.cv.canvasy(0)))
         got["항목 줄"] = bool(row) and (app.last_popup or [None])[0] == "할 일로"
         check(f"오른쪽 클릭: 머리줄·접힘·바·캐릭터 = ⋯ 메뉴, 항목 줄 = 항목 메뉴 {got}", all(got.values()))
+        # 첫 모드 항목(「펴기 (전체 보기)」·「접기 (오늘·밀린 것만)」)은 라벨대로 간다 — 캐릭터·바에서 돌아갈 곳이 접힘이어도 「펴기」는 전체로
+        # (12/10 2차: 캐릭터·base=compact 에서 「펴기 (전체 보기)」가 접힘으로 폈다)
+        went = {}
+        for name_, path_ in (("캐릭터·base=compact", ("compact", "pet")), ("바·base=compact", ("compact", "mini")),
+                             ("접힘", ("full", "compact")), ("전체", ("compact", "full"))):
+            for mode_ in path_:
+                app.set_mode(mode_)
+            r.update()
+            first_ = next(e_ for e_ in app.menu_entries() if e_ and e_[0] in ("펴기 (전체 보기)", "접기 (오늘·밀린 것만)"))
+            first_[1]()
+            r.update()
+            went[name_] = (first_[0], app.mode)
+        check(f"첫 모드 항목은 라벨대로(캐릭터·바·접힘에서 「펴기」 → 전체, 전체에서 「접기」 → 접힘) {went}",
+              went == {"캐릭터·base=compact": ("펴기 (전체 보기)", "full"), "바·base=compact": ("펴기 (전체 보기)", "full"),
+                       "접힘": ("펴기 (전체 보기)", "full"), "전체": ("접기 (오늘·밀린 것만)", "compact")})
+        app.set_mode("full")
+        r.update()
     if WIN:   # 「업데이트」는 설치본(%APPDATA%\ClTodo\bin · 시험용 CLTODO_* 없음)에서만 · get.ps1·install.ps1 결과 줄 읽기
         import shutil
         base = os.path.join(os.path.dirname(os.path.abspath(core.DATA)), "selftest-appdata")   # 가짜 APPDATA(시험 폴더 안)
@@ -4857,8 +5050,11 @@ def selftest():
         mi.cbSize = mapi.ct.sizeof(mi)
         mapi.u.GetMonitorInfoW(pm, mapi.ct.byref(mi))
         mr = (mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom)
-        full = dict(hwnd=1, cls="UnityWndClass", ours=False, rect=(mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] + 8),
-                    mon=pm, mon_rect=mr)
+        # 진짜 경계 없는 전체 화면(게임·F11 브라우저·영상)은 WS_POPUP 이라 사각형이 모니터와 같다(테두리만큼 넘쳐도 WS_POPUP 이면 후보).
+        # 제목 줄 있는 최대화 창은 작업 표시줄 자리가 없는 모니터(자동 숨김·둘째 모니터)에서 ±8px 로 모니터를 다 덮어도 묻지 않는다(12/10 2차)
+        full = dict(hwnd=1, cls="UnityWndClass", ours=False, rect=mr, mon=pm, mon_rect=mr, style=WS_POPUP, zoomed=False)
+        over8 = (mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] + 8)
+        maxed = dict(full, cls="Chrome_WidgetWin_1", style=WS_OVERLAPPEDWINDOW, zoomed=True)
         asked, state = [], [3]
         keep_fg, keep_uns = _fg_info, user_notification_state
         res = {}
@@ -4866,7 +5062,11 @@ def selftest():
             real_fg = keep_fg()                         # 진짜 앞 창 정보(이 프로세스 안에서만 — 탐색기에 묻지 않음)
             globals()["user_notification_state"] = lambda: asked.append(1) or state[0]
             for name, info, st_ in (("전체 화면", full, 3),
-                                    ("최대화(아래가 덜 덮임)", dict(full, rect=(mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] - 40)), 3),
+                                    ("테두리가 모니터 밖으로 8px(WS_POPUP 경계 없는 창)", dict(full, rect=over8), 3),
+                                    ("최대화된 WS_POPUP 창", dict(full, zoomed=True), 3),
+                                    ("제목 줄 있는 최대화 창 · 작업 표시줄 없는 모니터(±8)", dict(maxed, rect=over8), 2),
+                                    ("최대화(아래가 덜 덮임)", dict(maxed, rect=(mr[0] - 8, mr[1] - 8, mr[2] + 8, mr[3] - 40)), 3),
+                                    ("WS_POPUP 창이 아래를 덜 덮음", dict(full, rect=(mr[0], mr[1], mr[2], mr[3] - 40)), 3),
                                     ("바탕 화면", dict(full, cls="WorkerW"), 3), ("작업 표시줄", dict(full, cls="Shell_TrayWnd"), 2),
                                     ("우리 창", dict(full, ours=True), 3), ("다른 모니터", dict(full, mon=(pm or 0) + 1), 3),
                                     ("앞 창 없음", None, 3), ("전체 화면·알림 상태 5", full, 5)):
@@ -4875,10 +5075,14 @@ def selftest():
                 res[name] = (fullscreen_app_beside(*g_), len(asked) - n0)
         finally:
             globals()["_fg_info"], globals()["user_notification_state"] = keep_fg, keep_uns
-        want = {"전체 화면": (True, 1), "최대화(아래가 덜 덮임)": (False, 0), "바탕 화면": (False, 0), "작업 표시줄": (False, 0),
-                "우리 창": (False, 0), "다른 모니터": (False, 0), "앞 창 없음": (None, 0), "전체 화면·알림 상태 5": (False, 1)}
-        check(f"전체 화면 판정: 앞 창이 캐릭터 모니터를 다 덮을 때만 탐색기에 물음 {res}",
-              res == want and (real_fg is None or isinstance(real_fg, dict)))
+        want = {"전체 화면": (True, 1), "테두리가 모니터 밖으로 8px(WS_POPUP 경계 없는 창)": (True, 1),
+                "최대화된 WS_POPUP 창": (True, 1), "제목 줄 있는 최대화 창 · 작업 표시줄 없는 모니터(±8)": (False, 0),
+                "최대화(아래가 덜 덮임)": (False, 0), "WS_POPUP 창이 아래를 덜 덮음": (False, 0), "바탕 화면": (False, 0),
+                "작업 표시줄": (False, 0), "우리 창": (False, 0), "다른 모니터": (False, 0), "앞 창 없음": (None, 0),
+                "전체 화면·알림 상태 5": (False, 1)}
+        check(f"전체 화면 판정: 앞 창이 캐릭터 모니터를 다 덮는 전체 화면 모양일 때만 탐색기에 물음(제목 줄 있는 최대화 창은 뺌) {res}",
+              res == want and (real_fg is None or (isinstance(real_fg, dict) and isinstance(real_fg.get("style"), int)
+                                                    and isinstance(real_fg.get("zoomed"), bool))))
     if WIN:   # 모니터 오른쪽 아래 구석에서 캐릭터를 펴도 그 모니터 작업 영역 안(12/10: 아래가 잘리고 주 모니터로 튐)
         L, T, R, B = app.work_area()
         app.set_mode("pet")

@@ -43,7 +43,9 @@ STATE = SUPPORT / "claude"
 # Claude 에게 알려 줄 실행 이름: 훅 명령이 넘겨 준 것(설치 때 확인한 python·py) → 없으면 기본
 _arg = sys.argv[2] if len(sys.argv) > 2 else ""
 _py = _arg if re.fullmatch(r"[\w./][\w.:/~-]*", _arg) else ("python" if os.name == "nt" else "python3")
-_here = str(Path(__file__).resolve().parent / "todo.py")
+# 링크·정션을 따라가지 않은 경로(위 import 와 같은 기준). 훅 명령에 적힌 경로 그대로라서, 같은 경로로 만든
+# 허용 규칙(claude_setup allow)·스킬 명령과 글자가 같다 — AppData·홈을 정션·링크로 옮긴 PC 에서도
+_here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.py")
 if os.name == "nt":
     _here = _here.replace("\\", "/")
 else:

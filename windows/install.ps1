@@ -2,12 +2,15 @@
 #   git 없이 한 줄로:  irm https://raw.githubusercontent.com/lie-0022/cltodo/main/windows/get.ps1 | iex
 #   -NoClaude   Claude 연결은 빼고(이미 켠 연결은 그대로 — 끄려면 claude_setup.py uninstall)
 #   -NoLaunch   파일만 놓고 켜지는 않음
-#   -Yes / -No  처음 설정 물음에 미리 답함. 안 주면 터미널에서 한 번 묻고, 물을 수 없으면(창 없이 실행) 다음 Claude 대화에서 묻는다
+#   -Yes / -No  물음(처음 설정 · 꺼 둔 Claude 연결 다시 켜기)에 미리 답함. 안 주면 터미널에서 한 번 묻고, 물을 수 없으면(창 없이 실행)
+#               처음 설정은 다음 Claude 대화에서 묻고 꺼 둔 Claude 연결은 그대로 둔다
 #   -Update     위젯 메뉴 「업데이트」(get.ps1 -Update)용: 아무것도 묻지 않고 지금 설정 그대로, 결과는 debug.log 한 줄 + 윈도우 알림
 #   -Version 글  버전 글(get.ps1 이 넘김). 없으면 git 커밋(날짜 해시 — 놓을 파일을 커밋 없이 고쳤으면 끝에 「+수정」), 그것도 없으면 오늘 날짜
 #   -Log 파일   하는 일을 그 파일에도 적음
 #   -TestRoot 폴더   시험용: 쓰는 곳을 모두 그 폴더 아래로(레지스트리는 파일로), 위젯 끄기·켜기와 Claude 연결은 안 함.
-#                    빈 값이나, 진짜 위치(사용자 폴더·드라이브 맨 위·진짜 %APPDATA%\ClTodo·시작 메뉴)를 가리키면 아무것도 안 하고 멈춤
+#                    빈 값이나, 진짜 위치(사용자 폴더·드라이브 맨 위·진짜 %APPDATA%\ClTodo·시작 메뉴)를 가리키면 아무것도 안 하고 멈춤.
+#                    진짜 영구 환경 변수는 안 본다 — 그 폴더에 registry-Environment.json({"CLTODO_HOME": "…"})이 있으면 그것을 영구 값으로
+#                    (경로 값은 그 폴더 안이어야 함)
 #   -ClaudeSettings 파일   다른 settings.json 에 연결(시험·CLAUDE_CONFIG_DIR 용). 시험인데 진짜 ~\.claude(또는 CLAUDE_CONFIG_DIR)
 #                          안(하위 폴더 포함)이나 진짜 ~\.claude.json 을 가리키면 아무것도 안 하고 멈춤
 #   경로 인자(-TestRoot·-ClaudeSettings·-Log)의 상대 경로는 지금 PowerShell 위치(cd) 기준
@@ -17,9 +20,12 @@
 #   바로 가기 시작 메뉴 「클투두」(다시 켜기·보이기) · 시작프로그램 「클투두」(로그인 때 켜기). 둘 다 지킴이(--keepalive)로 띄움
 #   앱 목록   설정 > 앱 > 설치된 앱 「클투두」(제거 = bin\uninstall.ps1)
 #   Claude    %USERPROFILE%\.claude\settings.json 의 hooks (백업 남김). Claude Code가 없으면 건너뜀
-# 다시 실행하면 프로그램만 새것으로 바꾼다. 데이터·설정(자동 실행을 꺼 둔 것도)은 그대로.
+# 다시 실행하면 프로그램만 새것으로 바꾼다. 데이터·설정(자동 실행을 꺼 둔 것도)은 그대로. 꺼 둔 Claude 연결(훅·스킬)은
+# 터미널이면 켤지 묻고(-Yes 면 켬) 아니면 그대로 둔다(-Update 는 묻지 않고 켜져 있는 것만 새것으로).
 # 순서: 새 파일을 bin.new 에 놓고 검사 → 물을 것은 미리 묻기 → 위젯 끄기 → 바꿔 넣기 → 무슨 일이 있어도 다시 켜기
 #       → 제대로 안 켜지면(시작하다 죽기를 되풀이해도) 예전 파일로 되돌림
+# 결과는 위젯이 쓰는 debug.log 에 한 줄(「설치(install.ps1): 버전 …」·「업데이트(메뉴): 버전 …」, 문제가 있으면 「— 문제: …」) —
+# 위젯을 다시 켠 뒤에 적어서 메뉴 「업데이트」로 다시 켜진 위젯이 읽는다
 [CmdletBinding()]   # 모르는 옵션(오타)이면 아무것도 안 하고 멈춤 — 오타 난 -TestRoot 로 진짜 설치가 되지 않게
 param(
     [switch]$NoClaude, [switch]$NoLaunch, [switch]$Yes, [switch]$No, [switch]$Update,
@@ -38,6 +44,8 @@ $root = Split-Path -Parent $PSScriptRoot
 $appId = "io.github.lie-0022.cltodo"   # 알림·시작 메뉴 바로 가기의 앱 ID
 $logFile = $null    # -Log 를 푼 경로(못 쓰면 비움)
 $support = $null
+$watch = $null      # 위젯이 widget.lock·debug.log 를 쓰는 폴더(영구 CLTODO_HOME 이 있으면 그곳, 아니면 $support) — 0단계에서 정함
+$testEnv = @{}      # 시험(-TestRoot): 가짜 영구 환경 변수(CLTODO_HOME 말고) — 설치가 부르는 파이썬에 넘김
 $stage = $null
 
 function Say([string]$msg = "") {
@@ -46,12 +54,13 @@ function Say([string]$msg = "") {
 }
 
 function Write-DebugLine([string]$msg) {
-    # 위젯 debug.log 와 같은 자리·형식(꺼지고 켜진 까닭을 한곳에서 읽게)
-    if (-not $support) { return }
+    # 위젯 debug.log 와 같은 자리·형식(꺼지고 켜진 까닭을 한곳에서 읽게). 자리는 위젯이 쓰는 폴더($watch — 0단계 전이면 $support)
+    $dir = if ($watch) { $watch } else { $support }
+    if (-not $dir) { return }
     try {
-        [void][IO.Directory]::CreateDirectory($support)
+        [void][IO.Directory]::CreateDirectory($dir)
         $msg = $msg.Trim() -replace '\s*[\r\n]+\s*', " / "   # 기록 한 건은 한 줄로
-        [IO.File]::AppendAllText((Join-Path $support "debug.log"), (Get-Date).ToString("MM-dd HH:mm:ss.fff") + " " + $msg + "`r`n", $utf8)
+        [IO.File]::AppendAllText((Join-Path $dir "debug.log"), (Get-Date).ToString("MM-dd HH:mm:ss.fff") + " " + $msg + "`r`n", $utf8)
     } catch {}
 }
 
@@ -132,6 +141,7 @@ if ($TestRoot) {
 }
 $bin = Join-Path $support "bin"
 $backup = Join-Path $support "bin.old"     # 바꿔 넣기 전 파일(새 것이 안 켜지면 되돌림)
+$backupMark = Join-Path $support "bin.old.ok"   # bin.old 를 다 만들었다는 표시(bin.old 밖에 — 안에 두면 되돌릴 때 bin 으로 같이 복사됨)
 $pyFile = Join-Path $bin "cltodo.pyw"
 $lnkName = "클투두.lnk"
 $desc = "클투두 — 떠 있는 할일 창"
@@ -191,7 +201,11 @@ function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     $oldPref = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     $envs = @{ PYTHONIOENCODING = "utf-8"; PYTHON_MANAGER_AUTOMATIC_INSTALL = "false" }   # 파이썬 설치 관리자가 몰래 내려받지 않게
-    if ($TestRoot) { $envs.CLTODO_HOME = $support }
+    if ($TestRoot) {
+        # 시험: 위젯 폴더($watch — 가짜 영구 CLTODO_HOME 이 있으면 그곳)와 가짜 영구 환경 변수. 진짜 설치는 0단계에서 세션 값을 맞춰 둠
+        $envs.CLTODO_HOME = $(if ($watch) { $watch } else { $support })
+        foreach ($k in $testEnv.Keys) { $envs[$k] = $testEnv[$k] }
+    }
     $saved = @{}
     foreach ($k in $envs.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $envs[$k]) }
     $enc = $null
@@ -293,18 +307,29 @@ function Get-Answer($a) {
 }
 
 function Get-SourceVersion {
-    # 버전 글 = "날짜 커밋"(git 저장소면 git, 아니면 오늘 날짜만).
+    # 버전 글 = "날짜 커밋"(git 저장소면 git, 아니면 오늘 날짜만). 날짜는 커밋 시각(%ct, 시간대와 상관없는 초)을 이 PC 의 지역 날짜로 —
+    # get.ps1 이 GitHub zip 에서 만드는 날짜와 같은 기준(커미터 시간대 날짜 %cs 나 zip 의 UTC 날짜는 하루 어긋날 수 있었다).
     # 놓을 파일에 커밋 안 한 변경(또는 아직 커밋 안 한 새 파일)이 있으면 끝에 「+수정」 — 그 커밋과 내용이 달라서
+    $inv = [Globalization.CultureInfo]::InvariantCulture   # 달력이 다른 지역 설정이어도 서기 연도로
     if ((Test-Path -LiteralPath (Join-Path $root ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
-        $r = Invoke-Native "git" @("-C", $root, "log", "-1", "--format=%cs %h")
-        $v = @($r.Out) | Select-Object -Last 1
-        if ($r.Code -eq 0 -and "$v" -match '^\d{4}-\d\d-\d\d [0-9a-f]+$') {
+        $r = Invoke-Native "git" @("-C", $root, "log", "-1", "--format=%ct %h")
+        $line = "$(@($r.Out) | Select-Object -Last 1)".Trim()
+        if ($r.Code -eq 0 -and $line -match '^(\d+) ([0-9a-f]+)$') {
+            $hash = $matches[2]
+            $v = [DateTimeOffset]::FromUnixTimeSeconds([long]$matches[1]).ToLocalTime().ToString("yyyy-MM-dd", $inv) + " " + $hash
             $s = Invoke-Native "git" (@("-C", $root, "status", "--porcelain", "--") + @($files.Values | ForEach-Object { $_ -replace '\\', '/' }))
             if ($s.Code -eq 0 -and @($s.Out | Where-Object { "$_" -match '^[ MADRCUT?!]{2} \S' }).Count) { $v = "$v+수정" }
             return "$v"
         }
     }
-    Get-Date -Format "yyyy-MM-dd"
+    (Get-Date).ToString("yyyy-MM-dd", $inv)
+}
+
+function Get-VerKey([string]$v) {
+    # 버전 글에서 날짜를 뺀 것(커밋 해시와 「+수정」). 같은 커밋이면 날짜가 달라도(예전 판이 zip 의 UTC 날짜로 적은 것 등) 같은 판으로 본다
+    $v = "$v".Trim()
+    if ($v -match '^\d{4}-\d\d-\d\d (\S+)$') { return $matches[1] }
+    $v
 }
 
 function Copy-Into([string]$from, [string]$to) {
@@ -349,8 +374,9 @@ function Stop-Widget {
 }
 
 function Test-Locked {
-    # 위젯이 widget.lock 을 잡고 있으면 $true. 읽어 보기만 하므로 막 켜지는 위젯의 잠금과 엇갈리지 않는다
-    $p = Join-Path $support "widget.lock"
+    # 위젯이 widget.lock 을 잡고 있으면 $true. 읽어 보기만 하므로 막 켜지는 위젯의 잠금과 엇갈리지 않는다.
+    # 위젯이 쓰는 폴더($watch)를 본다 — 영구 CLTODO_HOME 을 받은 위젯은 거기에 잠금·기록을 쓴다(%APPDATA%\ClTodo 만 보면 잘 켜진 새 판을 되돌렸다)
+    $p = Join-Path $watch "widget.lock"
     if (-not (Test-Path -LiteralPath $p)) { return $false }
     try { $fs = [IO.File]::Open($p, "Open", "Read", "ReadWrite, Delete") } catch { return $false }
     try { [void]$fs.Read((New-Object byte[] 1), 0, 1); $false } catch [IO.IOException] { $true } catch { $false } finally { $fs.Close() }
@@ -366,14 +392,14 @@ function Wait-Locked([bool]$want, [int]$sec) {
 }
 
 function Get-LogMark {
-    # debug.log 의 지금 길이(켠 뒤에 새로 붙는 줄만 보려고)
-    try { [long](Get-Item -LiteralPath (Join-Path $support "debug.log") -ErrorAction Stop).Length } catch { [long]0 }
+    # debug.log(위젯이 쓰는 것 — $watch)의 지금 길이(켠 뒤에 새로 붙는 줄만 보려고)
+    try { [long](Get-Item -LiteralPath (Join-Path $watch "debug.log") -ErrorAction Stop).Length } catch { [long]0 }
 }
 
 function Get-LogSince([long]$mark) {
     # debug.log 에서 mark 뒤에 붙은 글. 그사이 debug.log.1 로 넘어가 짧아졌으면 처음부터
     try {
-        $fs = [IO.File]::Open((Join-Path $support "debug.log"), "Open", "Read", "ReadWrite, Delete")
+        $fs = [IO.File]::Open((Join-Path $watch "debug.log"), "Open", "Read", "ReadWrite, Delete")
         try {
             if ($fs.Length -lt $mark) { $mark = 0 }
             $n = [int][Math]::Min($fs.Length - $mark, 4MB)
@@ -435,7 +461,10 @@ function New-Icon([string]$src, [string]$ico) {
         $psi.RedirectStandardError = $true
         $psi.StandardErrorEncoding = $utf8
         $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
-        if ($TestRoot) { $psi.EnvironmentVariables["CLTODO_HOME"] = $support }
+        if ($TestRoot) {   # Invoke-Native 와 같음
+            $psi.EnvironmentVariables["CLTODO_HOME"] = $(if ($watch) { $watch } else { $support })
+            foreach ($k in $testEnv.Keys) { $psi.EnvironmentVariables[$k] = $testEnv[$k] }
+        }
         $p = [Diagnostics.Process]::Start($psi)
         [void]$p.StandardOutput.ReadToEndAsync()
         $err = $p.StandardError.ReadToEndAsync()
@@ -450,7 +479,7 @@ function New-Icon([string]$src, [string]$ico) {
 }
 
 function Show-LogTail {
-    $f = Join-Path $support "debug.log"
+    $f = Join-Path $watch "debug.log"
     if (Test-Path -LiteralPath $f) { Get-Content -LiteralPath $f -Tail 15 -Encoding UTF8 | ForEach-Object { Say "    $_" } }
 }
 
@@ -627,16 +656,101 @@ function Set-SetupAnswer([string]$answer) {
     }
 }
 
-# ---- 0) 시작 전 확인(여기까지는 아무것도 바꾸지 않는다)
-if (-not $TestRoot) {
-    # 시험용 환경 변수(CLTODO_HOME·CLTODO_DATA 등)는 진짜 설치에서 무시: 남기면 끝 안내의 데이터 경로가 틀리고,
-    # WMI 대신 Start-Process 로 켜면 위젯이 그 시험 데이터를 열고 지킴이도 job 밖으로 안 옮긴다
-    $testVars = @(Get-ChildItem Env: | Where-Object { $_.Name -like "CLTODO_*" })
-    if ($testVars.Count) {
-        Say ("(시험용 환경 변수는 이번 설치에서 무시해요: " + (($testVars | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ", ") + ")")
-        foreach ($v in $testVars) { Remove-Item -LiteralPath ("Env:\" + $v.Name) -ErrorAction SilentlyContinue }
-    }
+function Format-PsCommand([string]$exe, [string[]]$a) {
+    # PowerShell 창에 그대로 붙여 칠 명령 한 줄. 빈칸·한글 등이 든 인자는 작은따옴표로(안의 글자는 그대로)
+    $q = { param($s) if ($s -match '^[A-Za-z0-9_.:/\\=-]+$') { $s } else { "'" + ($s -replace "'", "''") + "'" } }
+    "& " + (& $q $exe) + " " + (($a | ForEach-Object { & $q "$_" }) -join " ")
 }
+
+function Get-PersistentEnv {
+    # 영구 환경 변수 CLTODO_*(이름은 대문자로): 사용자 것이 먼저, 없으면 시스템 것(cltodo.pyw persistent_env 와 같은 순서).
+    # [Environment] 가 REG_EXPAND_SZ 를 펼쳐 준다. 레지스트리는 읽기만 하고, 못 읽으면 없는 것으로 본다.
+    # 시험(-TestRoot)이면 진짜 값은 안 보고 시험 루트의 registry-Environment.json({"이름": "값"}, 없으면 영구 값 없음 = 예전과 같음)
+    $out = [ordered]@{}
+    if ($TestRoot) {
+        $f = Join-Path $TestRoot "registry-Environment.json"
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { return $out }
+        try { $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json } catch {
+            Fail "시험용 $f 을 못 읽었어요($($_.Exception.Message)) — 아무것도 안 바꿨어요."
+        }
+        foreach ($p in @($j.PSObject.Properties)) {
+            if ($p.Name -like "CLTODO_*" -and "$($p.Value)") { $out[$p.Name.ToUpperInvariant()] = "$($p.Value)" }
+        }
+        return $out
+    }
+    foreach ($scope in "Machine", "User") {   # 사용자 것이 시스템 것을 덮는다
+        $all = $null
+        try { $all = [Environment]::GetEnvironmentVariables($scope) } catch {}
+        if (-not $all) { continue }
+        foreach ($k in @($all.Keys)) {
+            if ("$k" -like "CLTODO_*" -and "$($all[$k])") { $out["$k".ToUpperInvariant()] = "$($all[$k])" }
+        }
+    }
+    $out
+}
+
+function Get-EnvPlan($session, $persist) {
+    # 세션의 CLTODO_* 가운데 영구 값이 없거나 영구 값과 다른 것 = 이 세션에서만 준 시험용 값(cltodo.pyw session_only_env 와 같은 규칙:
+    # 앞뒤 빈칸·대소문자·/ \ 차이는 같은 값). 돌려주는 것: Remove(지울 이름), Ignored(알릴 「이름=값」)
+    $remove = @()
+    $ignored = @()
+    foreach ($v in @($session)) {
+        $keep = $persist["$($v.Name)".ToUpperInvariant()]
+        $same = $null -ne $keep -and [string]::Equals("$keep".Trim().Replace('/', '\'), "$($v.Value)".Trim().Replace('/', '\'),
+            [StringComparison]::OrdinalIgnoreCase)
+        if (-not $same) { $remove += $v.Name; $ignored += "$($v.Name)=$($v.Value)" }
+    }
+    New-Object psobject -Property @{ Remove = $remove; Ignored = $ignored }
+}
+
+function Get-HomeDir([string]$v) {
+    # CLTODO_HOME·CLTODO_DATA 값 → 위젯이 쓰는 경로(todo.py 처럼 맨 앞 ~ 는 사용자 폴더, 상대 경로는 위젯이 도는 bin 기준)
+    $v = "$v".Trim()
+    if ($v -match '^~(?=$|[\\/])') {
+        $h = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
+        $v = $h + $v.Substring(1)
+    }
+    try { [IO.Path]::GetFullPath([IO.Path]::Combine($bin, $v)) } catch { $v }
+}
+
+function Get-ChildEnvValue([string]$name, [string]$v) {
+    # 설치가 부르는 파이썬(todo.py·claude_setup)에 넘길 영구 값. CLTODO_HOME·CLTODO_DATA 가 상대 경로면 위젯처럼 bin 기준으로 푼 경로를
+    # 준다(파이썬은 자기 작업 폴더 기준으로 푸는데 위젯은 bin 에서 돈다). 절대 경로·맨 앞 ~ 는 그대로(파이썬이 위젯과 같게 푼다)
+    if ($name -ne "CLTODO_HOME" -and $name -ne "CLTODO_DATA") { return $v }
+    $t = "$v".Trim()
+    $rooted = $true
+    try { $rooted = ($t -match '^~') -or [IO.Path]::IsPathRooted($t) } catch {}
+    if ($rooted) { return $v }
+    Get-HomeDir $v
+}
+
+# ---- 0) 시작 전 확인(여기까지는 아무것도 바꾸지 않는다)
+# 환경 변수 CLTODO_*(cltodo.pyw persistent_env·session_only_env 와 같은 규칙). 위젯은 WMI 로 떠서 영구 환경 변수(사용자·시스템)만 받는다.
+#   세션에만 있는 값(영구 값이 없거나 다름 — 시험용): 이번 설치에서 지우고 알림. 남기면 끝 안내의 데이터 경로가 틀리고,
+#     WMI 대신 Start-Process 로 켜면 위젯이 그 시험 데이터를 열고 지킴이도 job 밖으로 안 옮긴다
+#   영구 값: 이 세션도 그 값으로 둔다 — 설치가 부르는 todo.py·claude_setup 이 위젯·훅과 같은 config·데이터를 쓰게
+#     (경로가 상대 경로면 위젯처럼 bin 기준으로 푼 값 — Get-ChildEnvValue)
+#   켜짐 판정·기록(widget.lock·debug.log)은 위젯이 쓰는 폴더 $watch = 영구 CLTODO_HOME(있으면), 아니면 $support. bin 은 늘 $support\bin
+# 시험(-TestRoot)은 세션 값을 그대로 두고 진짜 영구 값도 안 본다(시험 루트의 registry-Environment.json 이 있으면 그것만)
+$persist = Get-PersistentEnv
+if ($TestRoot) {
+    foreach ($n in "CLTODO_HOME", "CLTODO_DATA") {
+        if ($persist[$n] -and -not (Test-InsidePath (Get-HomeDir $persist[$n]) $TestRoot)) {
+            $support = $null   # 시험 폴더 밖이면 멈춘다(위의 시험 가드와 같음: 아무것도 쓰지 않음)
+            Fail "시험인데 registry-Environment.json 의 $n 이 시험 폴더 밖을 가리켜요: $($persist[$n]) — 아무것도 안 바꿨어요."
+        }
+    }
+    foreach ($k in $persist.Keys) { if ($k -ne "CLTODO_HOME") { $testEnv[$k] = Get-ChildEnvValue $k $persist[$k] } }
+} else {
+    $plan = Get-EnvPlan @(Get-ChildItem Env: | Where-Object { $_.Name -like "CLTODO_*" }) $persist
+    if ($plan.Ignored.Count) { Say ("(시험용 환경 변수는 이번 설치에서 무시해요: " + ($plan.Ignored -join ", ") + ")") }
+    foreach ($n in $plan.Remove) { Remove-Item -LiteralPath ("Env:\" + $n) -ErrorAction SilentlyContinue }
+    foreach ($k in $persist.Keys) { [Environment]::SetEnvironmentVariable($k, (Get-ChildEnvValue $k $persist[$k])) }   # 이 프로세스에만
+}
+if ($persist.Count) {
+    Say ("영구 환경 변수 " + (($persist.Keys | ForEach-Object { "$_=$($persist[$_])" }) -join ", ") + " 을 위젯도 그대로 써요")
+}
+$watch = if ($persist["CLTODO_HOME"]) { Get-HomeDir $persist["CLTODO_HOME"] } else { $support }
 $files = [ordered]@{
     "cltodo.pyw" = "windows\cltodo.pyw"; "uninstall.ps1" = "windows\uninstall.ps1"; "get.ps1" = "windows\get.ps1"
     "todo.py" = "scripts\todo.py"; "claude_hook.py" = "scripts\claude_hook.py"; "claude_setup.py" = "scripts\claude_setup.py"
@@ -683,9 +797,14 @@ if ($py.Pyw -eq $py.Exe) { Say "  (pythonw.exe 가 없어 위젯과 함께 검�
 
 # ---- 2) 새 파일을 bin.new 에 놓고 검사(떠 있는 위젯은 아직 그대로)
 $wasInstalled = Test-Path -LiteralPath $pyFile
+# 지난번 되돌리기에 실패해 남겨 둔 예전 파일(bin.old + 표시)이 있으면 그것을 이번 백업으로 그대로 쓴다 — 지금 bin 은 예전·새 파일이
+# 섞였을 수 있어서, 지우고 다시 복사하면 하나뿐인 멀쩡한 예전 판이 사라진다. 표시가 없는 bin.old 는 덜 복사된 것일 수 있어 버린다
+$reuseBackup = (Test-Path -LiteralPath $backupMark -PathType Leaf) -and (Test-Path -LiteralPath $backup -PathType Container)
+$oldVerFile = Join-Path $(if ($reuseBackup) { $backup } else { $bin }) "version.txt"
 $oldVer = $null
-if (Test-Path -LiteralPath (Join-Path $bin "version.txt")) {
-    $oldVer = "$(Get-Content -LiteralPath (Join-Path $bin 'version.txt') -TotalCount 1 -Encoding UTF8)".Trim()
+if (Test-Path -LiteralPath $oldVerFile) {
+    $oldVer = "$(Get-Content -LiteralPath $oldVerFile -TotalCount 1 -Encoding UTF8)".Trim()
+    if (-not $oldVer) { $oldVer = $null }
 }
 if (-not $Version) { $Version = Get-SourceVersion }
 try {
@@ -722,11 +841,13 @@ if ($doClaude -and $TestRoot -and -not $ClaudeSettings) {
     $doClaude = $false
 }
 if ($doClaude -and -not (Test-Path -LiteralPath (Split-Path -Parent $settings)) -and -not (Get-Command claude -ErrorAction SilentlyContinue)) {
-    Say "  Claude Code가 없어서 Claude 연결은 건너뛰었어요(나중에 Claude Code를 깔면 이 설치를 다시 실행)."
+    Say "  Claude Code가 없어서 Claude 연결은 건너뛰었어요(나중에 Claude Code를 깔고 이 설치를 다시 실행하면 켤지 물어봐요)."
     $doClaude = $false
 }
 $more = @()
 $claude = $null
+$skillOn = $false
+$unsure = $false
 $state = $null
 $ans = $null
 $fixAllow = $false
@@ -742,8 +863,31 @@ if ($doClaude) {
         else { $more += @("--python", "python"); Say "  파이썬 경로에 띄어쓰기가 있어 Claude 훅에는 「python」으로 넣어요. 할일이 안 들어가면 파이썬을 PATH 에 넣고(설치 때 Add to PATH) 다시 설치해 주세요." }
     }
     if ($ClaudeSettings) { $more += @("--settings", $settings) }
-    # 지금 켜져 있는 클투두 훅·허용 규칙(업데이트는 켜져 있는 것만 새것으로, 허용 규칙은 모양이 다를 때만 맞춤)
+    # 지금 켜져 있는 클투두 훅·허용 규칙·스킬(업데이트는 켜져 있는 것만 새것으로, 허용 규칙은 모양이 다를 때만 맞춤)
     $claude = Get-ClaudeState (Join-Path $stage "claude_setup.py")
+    $skillOn = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $settings) "skills\cltodo")
+    # 꺼 두었는지 모름: 이미 설치돼 있고 스킬 폴더도 없는데 Claude 상태를 못 읽음(settings.json 이 깨짐 등). 지금처럼 켜 보되,
+    # 3) 에서 훅을 못 켰으면 스킬도 놓지 않는다 — 스킬만 놓이면 고친 뒤 다시 설치할 때 「켜져 있음」으로 보여 묻지 않고 켜 버린다
+    # (install.sh 의 UNSURE 와 같음)
+    $unsure = -not $Update -and $wasInstalled -and -not $claude -and -not $skillOn
+    if (-not $Update -and $wasInstalled -and $claude -and $claude.hooks -eq "off" -and -not $skillOn) {
+        # 이미 설치돼 있는데 클투두 훅·스킬이 다 꺼져 있음: 사용자가 끈 것일 수 있다(README 의 끄는 법). 다시 설치(한 줄 설치를 다시
+        # 실행 등)가 몰래 켜지 않게 터미널이면 묻고(-Yes 면 켬, -No 면 그대로), 물을 수 없으면 그대로 둔다.
+        # -NoClaude 로 깔았거나 Claude Code 를 나중에 깐 뒤 다시 설치해 켜는 것도 이 물음으로
+        $on = $false
+        if ($Yes) { $on = $true }
+        elseif ($No) { Say "  Claude 연결은 꺼 둔 그대로예요." }
+        elseif (Test-CanAsk) {
+            $a = Ask "Claude 연결(훅·스킬)이 꺼져 있어요. 켤까요? [y/N]"
+            $on = "$a".Trim() -ne "" -and (Get-Answer $a) -eq "y"   # 기본은 아니오(Enter 도 아니오)
+            if (-not $on) { Say "  Claude 연결은 꺼 둔 그대로예요." }
+        } else {
+            Say "  Claude 연결은 꺼 둔 그대로예요(켜려면 터미널에서 다시 설치하고 y)."
+        }
+        if (-not $on) { $doClaude = $false }
+    }
+}
+if ($doClaude) {
     # 처음 설정: 한 번만 묻는다. 물을 수 없으면 기록하지 않고 둔다 → 다음 Claude 대화에서 한 번 묻는다
     $st = Invoke-Native $py.Exe @((Join-Path $stage "todo.py"), "setup", "status")
     foreach ($l in $st.Out) { if ("$l".Trim() -match '^클투두: ') { Say "  $("$l".Trim())" } }   # config.json 을 못 읽음 등
@@ -770,9 +914,13 @@ if ($doClaude) {
 # ---- 3) 위젯 끄기 → 바꿔 넣기 → 바로 가기·앱 목록·Claude. 여기부터는 무슨 일이 있어도 끝에서 다시 켠다
 $launch = -not $NoLaunch -and -not $TestRoot
 $stuck = $false
+$haveBackup = $false    # 이번 실행의 백업(bin.old)이 있음 — 새로 만들었거나 지난번 것을 그대로 씀
 $swapped = $false
+$swapFailed = $false    # 새 파일을 bin 에 바꿔 넣다 실패함(그러면 곧바로 예전 파일로 되돌린다)
 $failed = $null
-$rollingBack = $false   # 되돌리기를 시작함(그러면 bin.old 는 지우지 않는다 — 되돌리기가 실패하면 그것이 유일한 예전 파일)
+$launchWhy = $null      # 처음 설치(되돌릴 예전 판 없음)인데 위젯이 안 켜짐 — 까닭(설치는 끝난 것으로 본다)
+$downAfter = $null      # 되돌린 뒤(또는 바꿔 넣지 못해 예전 판으로) 다시 켠 위젯도 안 켜짐 — 까닭
+$rollingBack = $false   # 되돌리기를 시작함(마치지 못하면 bin.old·표시를 남긴다 — 그것이 유일한 예전 파일)
 $rolledBack = $false    # 되돌리기를 마침
 $allowFixed = $false
 try {
@@ -783,20 +931,31 @@ try {
             Say "떠 있는 위젯을 끄지 못했어요(관리자 권한으로 떠 있을 수 있어요). 파일만 바꾸고, 새 버전은 다음에 켤 때부터예요."
         }
     }
-    if ($wasInstalled) {
+    if ($reuseBackup) {
+        Say "  지난번 되돌리기에 실패해 남겨 둔 예전 파일을 백업으로 그대로 써요($backup)."
+        $haveBackup = $true
+    } elseif ($wasInstalled) {
+        if (Test-Path -LiteralPath $backupMark) { Remove-Item -LiteralPath $backupMark -Force }   # 짝 없는 표시
         if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
         Copy-Item -LiteralPath $bin -Destination $backup -Recurse
+        # 다 만든 뒤에만 표시를 쓴다(복사가 중간에 끊긴 bin.old 는 표시가 없어 다음 설치가 버림)
+        [IO.File]::WriteAllText($backupMark, (Get-Date).ToString("yyyy-MM-dd HH:mm:ss") + " bin.old = " + $(if ($oldVer) { $oldVer } else { "이전 판" }) + "`r`n", $utf8)
+        $haveBackup = $true
     }
     try {
         Copy-Into $stage $bin
         $swapped = $true
     } catch {
+        # 여기서 멈추지 않고(exit) throw → 바깥 catch($failed) → finally(위젯 다시 켜기) → 결과 줄. exit 하면 실패 줄이 위젯을 다시 켜기
+        # 전에 적혀서, 메뉴 「업데이트」로 다시 켜진 위젯이 (켠 뒤의 줄만 보므로) 실패를 알리지 못했다
         $why = "$($_.Exception.Message)".Trim()
-        if (-not ($wasInstalled -and (Test-Path -LiteralPath $backup))) { Fail "파일을 바꿔 넣지 못했어요: $why" }
+        $swapFailed = $true
+        if (-not $haveBackup) { throw "파일을 바꿔 넣지 못했어요: $why" }
         $rollingBack = $true
+        $why2 = ""
         try { Restore-Backup; $rolledBack = $true } catch { $why2 = "$($_.Exception.Message)".Trim() }
-        if ($rolledBack) { Fail "파일을 바꿔 넣지 못했어요(예전 파일로 되돌림): $why" }
-        Fail "파일을 바꿔 넣지 못했고 예전 파일로 되돌리지도 못했어요: $why / $why2 — 예전 파일은 $backup 에 남겨 뒀어요."
+        if ($rolledBack) { throw "파일을 바꿔 넣지 못했어요(예전 파일로 되돌림): $why" }
+        throw "파일을 바꿔 넣지 못했고 예전 파일로 되돌리지도 못했어요: $why / $why2 — 예전 파일은 $backup 에 남겨 뒀어요."
     }
 
     # 바로 가기: 시작 메뉴(다시 켜기·보이기 — 떠 있을 때 누르면 앞으로 나옴) + 시작프로그램(로그인 때)
@@ -823,23 +982,37 @@ try {
         $setup = Join-Path $bin "claude_setup.py"
         $todo = Join-Path $bin "todo.py"
         $hooksOn = [bool]($claude -and ($claude.hooks -in @("on", "partial")))
-        $skillOn = Test-Path -LiteralPath (Join-Path (Split-Path -Parent $settings) "skills\cltodo")
-        # 업데이트(-Update)는 지금 켜져 있는 것만 새것으로 맞춘다(사용자가 꺼 둔 클투두 훅은 그대로)
+        # 업데이트(-Update)는 지금 켜져 있는 것만 새것으로 맞춘다(사용자가 꺼 둔 클투두 훅은 그대로). $skillOn 은 2-1 에서 봄
         $steps = @()
         if (-not $Update -or $hooksOn) { $steps += , @("install", "--hook", (Join-Path $bin "claude_hook.py")) }
         if (-not $Update -or $skillOn) { $steps += , @("skill", "install", "--skill", (Join-Path $bin "skill")) }
+        $hookFailed = $false
         foreach ($s in $steps) {
+            if ($s[0] -eq "skill" -and $hookFailed -and $unsure) {
+                # 꺼 둔 연결일 수도 있다(스킬 폴더 없음 + 상태를 못 읽음) → 스킬만 놓아 「켜짐」처럼 보이게 하지 않는다
+                Say "  cltodo 스킬도 놓지 않았어요(꺼 두었던 연결일 수 있어서) — 고친 뒤 다시 설치하면 켤지 물어요."
+                continue
+            }
             $r = Invoke-Native $py.Exe (@($setup) + $s + $more)
             foreach ($l in $r.Out) { Say "  $l" }
-            if ($r.Code -ne 0) { Say "  Claude 연결 중 오류(코드 $($r.Code)) — 위젯은 그대로 써요." }
+            if ($r.Code -ne 0) {
+                if ($s[0] -eq "install") { $hookFailed = $true }
+                Say "  Claude 연결 중 오류(코드 $($r.Code)) — 위젯은 그대로 써요."
+            }
         }
         $allow = @($setup, "allow", "--todo", $todo) + $more
         if ($state -eq "pending") {
             if ($ans -eq "y") {
                 $r = Invoke-Native $py.Exe $allow
                 foreach ($l in $r.Out) { Say "  $l" }
-                if ($r.Code -ne 0) { Say "  허용 규칙을 넣지 못했어요(코드 $($r.Code)) — Claude가 todo.py 를 쓸 때 한 번씩 물을 수 있어요." }
-                Set-SetupAnswer "consented"
+                if ($r.Code -eq 0) {
+                    Set-SetupAnswer "consented"
+                } else {
+                    # 허용 규칙이 안 들어갔으면 동의를 적지 않는다(pending 그대로). 적어 두면 settings.json 을 고친 뒤 다시 설치해도
+                    # 묻지도 넣지도 않아, 동의한 「매번 묻지 않게」가 영영 안 됐다
+                    Say "  허용 규칙을 넣지 못해 처음 설정 답은 적지 않았어요 — 고친 뒤 설치를 다시 하면 다시 물어요(코드 $($r.Code))."
+                    Say ("  지금 넣으려면: " + (Format-PsCommand $py.Exe $allow))
+                }
             } elseif ($ans -eq "n") {
                 Set-SetupAnswer "declined"
             } else {
@@ -863,7 +1036,7 @@ try {
     Say "설치 중 문제가 생겼어요: $failed"
 } finally {
     # 바꿔 넣었거나 예전 판이 있을 때만 켠다(처음 설치가 반쯤 놓인 채면 켜지 않음)
-    if ($launch -and -not $stuck -and ($swapped -or $wasInstalled)) {
+    if ($launch -and -not $stuck -and ($swapped -or $wasInstalled -or $rolledBack)) {
         try {
             $mark = Get-LogMark
             Start-Widget
@@ -873,7 +1046,7 @@ try {
             } else {
                 Say "위젯이 제대로 켜지지 않았어요($notUp). debug.log 마지막 줄:"
                 Show-LogTail
-                if ($swapped -and (Test-Path -LiteralPath $backup)) {
+                if ($swapped -and $haveBackup -and (Test-Path -LiteralPath $backup)) {
                     Say "예전 파일로 되돌리고 다시 켜요."
                     Stop-Widget
                     [void](Wait-Locked $false 6)
@@ -889,27 +1062,69 @@ try {
                     }
                     $mark = Get-LogMark
                     Start-Widget
-                    if (-not (Wait-Running $mark)) { Say $(if ($rolledBack) { "예전 버전으로 다시 켰어요." } else { "위젯을 다시 켰어요." }) }
-                    else { Say "그래도 안 켜졌어요. 시작 메뉴에서 「클투두」를 눌러 보세요." }
+                    $notUp2 = Wait-Running $mark
+                    if (-not $notUp2) { Say $(if ($rolledBack) { "예전 버전으로 다시 켰어요." } else { "위젯을 다시 켰어요." }) }
+                    else {
+                        # 새 판이 안 켜진 까닭이 파이썬·tkinter 쪽이면 예전 판도 같이 안 켜진다 — 결과 줄·알림에도 남긴다
+                        Say "그래도 안 켜졌어요. 시작 메뉴에서 「클투두」를 눌러 보세요."
+                        $downAfter = $notUp2
+                        $nu = $(if ($rolledBack) { "다시 켠 예전 판도 켜지지 않음" } else { "다시 켠 위젯도 켜지지 않음" }) + "($notUp2) — 시작 메뉴에서 「클투두」"
+                        $failed = if ($failed) { "$failed / $nu" } else { $nu }
+                    }
+                } elseif ($swapped -and -not $wasInstalled) {
+                    # 처음 설치(되돌릴 예전 판 없음): 파일은 다 놓았지만 위젯이 안 켜짐 — 결과 줄·끝 안내에 남긴다
+                    $launchWhy = $notUp
+                } else {
+                    # 바꿔 넣지 못했거나 그 전에 멈춰 예전 판(되돌리기가 덜 됐으면 섞인 판)을 다시 켰는데 안 켜짐.
+                    # (바꿔 넣었는데 백업 bin.old 가 그사이 없어졌으면 새 판이 안 켜진 채 — 되돌리지 못함)
+                    $downAfter = $notUp
+                    $nu = if ($swapped) { "새 버전이 켜지지 않았는데 예전 파일(bin.old)이 없어 되돌리지 못함($notUp)" }
+                        elseif ($swapFailed -and -not $rolledBack) { "다시 켠 위젯도 켜지지 않음($notUp) — 시작 메뉴에서 「클투두」" }
+                        else { "다시 켠 예전 판도 켜지지 않음($notUp) — 시작 메뉴에서 「클투두」" }
+                    $failed = if ($failed) { "$failed / $nu" } else { $nu }
                 }
             }
         } catch { Say "위젯을 다시 켜다 문제가 생겼어요: $($_.Exception.Message)" }
     }
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    if (-not $rollingBack) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
+    # 예전 파일(bin.old): 새 판으로 끝났거나 되돌리기를 마쳤으면 표시를 먼저 지우고 bin.old 를 지운다(bin.old 를 못 지워도 표시가 없으니
+    # 다음 설치가 버림). 되돌리기를 마치지 못했으면 둘 다 남긴다 — 다음 설치가 표시를 보고 bin.old 를 그대로 백업으로 쓴다
+    if (-not $rollingBack -or $rolledBack) {
+        Remove-Item -LiteralPath $backupMark -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
-# ---- 4) 끝
+# ---- 4) 끝. 결과 줄(위젯 cltodo.pyw 가 읽는다 — 실패면 UPDATE_BAD 의 「되돌림·되돌리·안 켜져서·— 문제:」 가운데 하나가 꼭 든다)
 $oldShown = if ($oldVer) { $oldVer } else { "이전 판" }
-$shownVer = if ($rolledBack) { "$oldShown (새 버전 $Version 은 안 켜져서 되돌림)" }
-    elseif ($rollingBack) { "$Version (안 켜져서 되돌리려 했지만 못 함)" }
-    elseif ($oldVer -and $oldVer -ne $Version) { "$oldVer → $Version" }
+# 되돌리기를 마치지 못했으면 bin 은 예전·새 파일이 섞였을 수 있다(복사가 파일 하나에서 멈춤 — bin\version.txt 가 어느 쪽인지도 모름).
+# 한쪽 버전만 적으면 메뉴 맨 아래 버전(bin\version.txt)과 어긋나므로 둘 다 적는다(같은 커밋이면 한쪽만)
+$mixed = if ($oldVer -and (Get-VerKey $oldVer) -eq (Get-VerKey $Version)) { "$Version (" } else { "섞인 판(" + $(if ($oldVer) { "예전 $oldVer" } else { "예전 판" }) + "·새 $Version — " }
+$shownVer = if ($swapFailed -and $rolledBack) { "$oldShown (새 파일을 바꿔 넣지 못해 예전 판 그대로)" }
+    elseif ($swapFailed -and $rollingBack) { $mixed + "바꿔 넣다 멈췄고 되돌리기도 못 함, 예전 파일은 bin.old)" }
+    elseif ($rolledBack) { "$oldShown (새 버전 $Version 은 안 켜져서 되돌림)" }
+    elseif ($rollingBack) { $mixed + "새 버전이 안 켜져서 되돌리려 했지만 못 함, 예전 파일은 bin.old)" }
+    elseif (-not $swapped -and $failed) { if ($haveBackup -or $wasInstalled) { "$oldShown (새 버전 $Version 으로 못 바꿈)" } else { "$Version (파일을 다 놓지 못함)" } }
+    elseif ($oldVer -and (Get-VerKey $oldVer) -ne (Get-VerKey $Version)) { "$oldVer → $Version" }   # 같은 커밋이면 한쪽만
     else { $Version }
 $how = if ($Update) { "업데이트(메뉴)" } else { "설치(install.ps1)" }
-Write-DebugLine ("{0}: 버전 {1}{2}" -f $how, $shownVer, $(if ($failed) { " — 문제: $failed" } else { "" }))
+$problem = @(@($failed, $(if ($launchWhy) { "위젯이 켜지지 않음($launchWhy)" })) | Where-Object { $_ })
+Write-DebugLine ("{0}: 버전 {1}{2}" -f $how, $shownVer, $(if ($problem.Count) { " — 문제: " + ($problem -join " / ") } else { "" }))
 $allowNote = if ($allowFixed) { " · 허용 규칙을 지금 모양으로 맞췄어요" } else { "" }
-if ($rolledBack) { Show-Toast "업데이트하지 못했어요" "새 버전이 켜지지 않아 예전 버전으로 되돌렸어요." }
-elseif ($failed) { Show-Toast "업데이트를 다 끝내지 못했어요" $failed }
+$startHint = "시작 메뉴에서 「클투두」를 눌러 주세요"
+# 다시 켠 위젯도 안 켜졌으면($downAfter) 알림이 사용자에게 닿는 유일한 길이다. 알림 본문은 200자에서 잘리므로(긴 경로가 든 오류 뒤에
+# 붙은 「— 시작 메뉴에서 「클투두」」가 잘려 나갔다) 그 안내를 본문 맨 앞에 두고, $failed 끝의 같은 안내는 뺀다
+$downNote = if ($downAfter) { "위젯이 켜지지 않았어요 — $startHint. " } else { "" }
+$failedBody = if ($downAfter -and $failed) { $failed.Replace(" — 시작 메뉴에서 「클투두」", "") } else { $failed }
+if ($swapFailed -and $rolledBack) {
+    Show-Toast "업데이트하지 못했어요" ("새 파일을 바꿔 넣지 못해 예전 버전 그대로예요" + $(if ($downAfter) { " — 위젯이 켜지지 않았어요. $startHint" } else { "" }))
+}
+elseif ($rolledBack -and -not $downAfter) { Show-Toast "업데이트하지 못했어요" "새 버전이 켜지지 않아 예전 버전으로 되돌렸어요." }
+elseif ($rolledBack) { Show-Toast "업데이트하지 못했어요" "예전 버전으로 되돌렸지만 위젯이 켜지지 않았어요 — $startHint" }
+elseif ($rollingBack) { Show-Toast "업데이트하지 못했고 되돌리지도 못했어요" ($downNote + $failedBody) }   # 섞인 판일 수 있음(예전 파일은 bin.old)
+elseif ($failed -and -not $swapped) { Show-Toast "업데이트하지 못했어요" ($downNote + $failedBody) }
+elseif ($failed) { Show-Toast "업데이트를 다 끝내지 못했어요" ($downNote + $failedBody) }
+elseif ($launchWhy) { Show-Toast "업데이트했지만 위젯이 켜지지 않았어요" "버전 $Version — $startHint" }
 elseif ($stuck) { Show-Toast "업데이트했어요" ("버전 $Version — 위젯을 다시 켜면 새 버전이에요." + $allowNote) }
 else { Show-Toast "업데이트했어요" ("버전 $Version" + $allowNote) }
 if ($failed -or $rolledBack) { exit 1 }
@@ -918,7 +1133,12 @@ $cmd = if ($py.Hook -match '\s') { "& `"$($py.Hook)`"" } else { $py.Hook }
 $data = @((Invoke-Native $py.Exe @((Join-Path $bin "todo.py"), "path")).Out) | Select-Object -Last 1
 if (-not $data) { $data = Join-Path $support "todos.json" }
 Say ""
-Say "설치 끝 (버전 $shownVer)"
+if ($launchWhy) {
+    # 처음 설치에서 위젯만 안 켜짐: 파일·바로 가기는 다 놓았으므로 코드는 0(get.ps1 이 「설치를 끝내지 못했어요」라고 하지 않게)
+    Say "설치는 끝났지만 위젯이 켜지지 않았어요($launchWhy) — 버전 $shownVer. 위 debug.log 줄을 보고, 시작 메뉴에서 「클투두」를 눌러 보세요."
+} else {
+    Say "설치 끝 (버전 $shownVer)"
+}
 Say "  프로그램  $bin"
 Say "  데이터    $data"
 Say "  다시 켜기 시작 메뉴 → 클투두 (숨겼을 때 다시 보이기도 이걸로)"

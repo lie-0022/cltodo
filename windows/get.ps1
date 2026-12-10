@@ -123,9 +123,15 @@ function Invoke-ClTodoGet {
         } catch {}
     }
     function Get-ZipVersion([string]$zip) {
-        # "date commit" like git log --format="%cs %h": GitHub puts the commit id in the zip comment
-        # and the commit time on every entry
+        # "date commit" like install.ps1 makes from git: GitHub puts the commit id in the zip comment and the commit time on
+        # every entry. The date is the commit time as a date on this PC's clock: read from the first entry's extended
+        # timestamp (extra field 0x5455 "UT", seconds since 1970 UTC, written by git archive) in the central directory.
+        # The entry's DOS time is only the fallback: it is the zip maker's local clock (UTC on GitHub), so a commit made
+        # early in the morning here showed the day before. .NET Framework's ZipArchiveEntry does not expose extra fields,
+        # so the bytes are read here
         try {
+            $sha = $null
+            $d = $null
             $fs = [IO.File]::OpenRead($zip)
             try {
                 $n = [int][Math]::Min($fs.Length, 66000)
@@ -133,19 +139,49 @@ function Invoke-ClTodoGet {
                 $buf = New-Object byte[] $n
                 $got = 0
                 while ($got -lt $n) { $r = $fs.Read($buf, $got, $n - $got); if ($r -le 0) { break }; $got += $r }
-            } finally { $fs.Close() }
-            $sha = $null
-            for ($i = $n - 22; $i -ge 0; $i--) {
-                if ($buf[$i] -eq 0x50 -and $buf[$i + 1] -eq 0x4B -and $buf[$i + 2] -eq 5 -and $buf[$i + 3] -eq 6) {
-                    $len = [Math]::Min([int][BitConverter]::ToUInt16($buf, $i + 20), $n - $i - 22)
-                    $sha = [Text.Encoding]::ASCII.GetString($buf, $i + 22, $len)
-                    break
+                $cdAt = [long]-1
+                for ($i = $n - 22; $i -ge 0; $i--) {
+                    # end of central directory: PK 5 6 ... central directory offset at +16, comment length at +20, comment
+                    if ($buf[$i] -eq 0x50 -and $buf[$i + 1] -eq 0x4B -and $buf[$i + 2] -eq 5 -and $buf[$i + 3] -eq 6) {
+                        $len = [Math]::Min([int][BitConverter]::ToUInt16($buf, $i + 20), $n - $i - 22)
+                        $sha = [Text.Encoding]::ASCII.GetString($buf, $i + 22, $len)
+                        $cdAt = [long][BitConverter]::ToUInt32($buf, $i + 16)
+                        break
+                    }
                 }
+                if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }
+                # first central directory entry: PK 1 2, name length at +28, extra length at +30, name from +46, then the extra
+                # fields (id, size, data). In the central directory the UT field holds the flags byte and the modification time
+                if ($cdAt -ge 0 -and $cdAt -lt [uint32]::MaxValue -and $cdAt + 46 -le $fs.Length) {
+                    [void]$fs.Seek($cdAt, "Begin")
+                    $h = New-Object byte[] 46
+                    $got = 0
+                    while ($got -lt 46) { $r = $fs.Read($h, $got, 46 - $got); if ($r -le 0) { break }; $got += $r }
+                    if ($got -eq 46 -and $h[0] -eq 0x50 -and $h[1] -eq 0x4B -and $h[2] -eq 1 -and $h[3] -eq 2) {
+                        $nl = [int][BitConverter]::ToUInt16($h, 28)
+                        $xl = [int][BitConverter]::ToUInt16($h, 30)
+                        $x = New-Object byte[] ($nl + $xl)
+                        $got = 0
+                        while ($got -lt $x.Length) { $r = $fs.Read($x, $got, $x.Length - $got); if ($r -le 0) { break }; $got += $r }
+                        $p = $nl
+                        while ($p + 4 -le $got) {
+                            $id = [int][BitConverter]::ToUInt16($x, $p)
+                            $sz = [int][BitConverter]::ToUInt16($x, $p + 2)
+                            if ($id -eq 0x5455 -and $sz -ge 5 -and $p + 9 -le $got -and ($x[$p + 4] -band 1)) {
+                                $t = [BitConverter]::ToInt32($x, $p + 5)
+                                $d = [DateTimeOffset]::FromUnixTimeSeconds([long]$t).ToLocalTime().DateTime
+                                break
+                            }
+                            $p += 4 + $sz
+                        }
+                    }
+                }
+            } finally { $fs.Close() }
+            if ($null -eq $d) {
+                $z = [IO.Compression.ZipFile]::OpenRead($zip)
+                try { $d = $z.Entries[0].LastWriteTime.DateTime } finally { $z.Dispose() }
             }
-            if ($sha -notmatch '^[0-9a-f]{40}$') { return $null }
-            $z = [IO.Compression.ZipFile]::OpenRead($zip)
-            try { $d = $z.Entries[0].LastWriteTime.DateTime } finally { $z.Dispose() }
-            return ("{0:yyyy-MM-dd} {1}" -f $d, $sha.Substring(0, 7))
+            return ($d.ToString("yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture) + " " + $sha.Substring(0, 7))
         } catch { return $null }
     }
 
