@@ -9,57 +9,51 @@
 세션 시작 때 같이 넣는 것: 지금 프로젝트 이름(할일에 붙이라고), 처음 설정이 안 됐으면 그 안내.
 목록이 60개를 넘으면 오늘·밀림 + 지금 프로젝트 일만 자세히, 나머지는 분류별 개수만 넣는다.
 
-데이터 파일은 읽기만 한다. 고치는 건 늘 scripts/todo.py (잠금을 잡고 씀).
-~/.claude/settings.json 의 hooks 에 등록해서 쓴다 — README 「Claude 연결」 참고.
+데이터 파일은 읽기만 한다. 고치는 건 늘 scripts/todo.py (잠금을 잡고 씀). 설정·데이터 읽기도 todo.py 것을 같이 쓴다.
+못 읽으면(드라이브 없음·형식 깨짐·파일이 지금 없음) 세션 시작에만 알리고(파일만 없으면 0개 글·규칙 줄 + 한 줄),
+메시지 때는 아무것도 넣지 않는다(스냅숏도 그대로 — 돌아오면 바뀐 것만).
+~/.claude/settings.json 의 hooks 에 등록해서 쓴다(claude_setup.py install) — README 「Claude 연결」 참고.
+  claude_hook.py session|prompt [실행 이름]   실행 이름(python·py·python3)은 Claude 에게 알려 줄 todo.py 명령에 쓴다
 """
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 import unicodedata
 from pathlib import Path
 
-def support_dir():
-    """설정·데이터 기본 폴더: 맥 ~/Library/Application Support/ClTodo · 윈도우 %APPDATA%\\ClTodo · 그 밖 ~/.config/cltodo"""
-    if os.environ.get("CLTODO_HOME"):      # 시험·측정용: 설정·데이터 폴더를 통째로 다른 곳으로
-        return os.path.expanduser(os.environ["CLTODO_HOME"])
-    home = os.path.expanduser("~")
-    if sys.platform == "darwin":
-        return os.path.join(home, "Library", "Application Support", "ClTodo")
-    if os.name == "nt":
-        return os.path.join(os.environ.get("APPDATA") or os.path.join(home, "AppData", "Roaming"), "ClTodo")
-    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "cltodo")
-
-
-SUPPORT = Path(support_dir())
-for _s in (sys.stdout,):   # 윈도우에서도 UTF-8로 내보낸다
+for _s in (sys.stdout, sys.stderr):   # 윈도우에서도 UTF-8로 내보낸다(못 쓰는 글자는 ?로 — 예외로 출력이 통째로 빠지지 않게)
     try:
-        _s.reconfigure(encoding="utf-8")
+        _s.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
 
+# -I(격리) 실행·runpy 래퍼는 스크립트 폴더를 sys.path 에 넣지 않는다 → 같은 폴더의 todo.py 를 쓰려고 넣는다
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import todo as core   # 설정(config.json)·데이터 읽기를 위젯·명령과 똑같이(BOM·~·%변수%(윈도우)·잠깐 못 읽음 처리)
+except Exception:         # todo.py 가 없으면(반쯤 지운 설치 등) 아무것도 안 넣고 끝낸다 — 대화는 막지 않는다
+    sys.exit(0)
 
-def config():
-    try:
-        c = json.loads((SUPPORT / "config.json").read_text(encoding="utf-8"))
-        return c if isinstance(c, dict) else {}
-    except Exception:
-        return {}
-
-
-CONFIG = config()
-# 데이터 위치: ① 환경변수 ② config.json 의 "data" ③ 기본 위치 (위젯·todo.py 와 같은 순서)
-DATA = Path(os.path.expanduser(os.environ.get("CLTODO_DATA") or CONFIG.get("data")
-                               or str(SUPPORT / "todos.json")))
+SUPPORT = Path(core.SUPPORT)
+CONFIG = core.read_config()
 STATE = SUPPORT / "claude"
-_py = "python" if os.name == "nt" else "python3"
-_here = str(Path(__file__).resolve().parent / "todo.py")
+# Claude 에게 알려 줄 실행 이름: 훅 명령이 넘겨 준 것(설치 때 확인한 python·py) → 없으면 기본
+_arg = sys.argv[2] if len(sys.argv) > 2 else ""
+_py = _arg if re.fullmatch(r"[\w./][\w.:/~-]*", _arg) else ("python" if os.name == "nt" else "python3")
+# 링크·정션을 따라가지 않은 경로(위 import 와 같은 기준). 훅 명령에 적힌 경로 그대로라서, 같은 경로로 만든
+# 허용 규칙(claude_setup allow)·스킬 명령과 글자가 같다 — AppData·홈을 정션·링크로 옮긴 PC 에서도
+_here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.py")
 if os.name == "nt":
     _here = _here.replace("\\", "/")
 else:
     _here = _here.replace(str(Path.home()), "$HOME", 1)
 TODO_PY = f'{_py} "{_here}"'
+# 여러 명령을 한 번에: 윈도우는 Claude 가 PowerShell 도구로도 돌린다(Windows PowerShell 5.1 은 && 가 문법 오류)
+MANY = ("(여러 건은 한 줄로: Bash는 &&, PowerShell은 ; 로 잇기. JSON 직접 수정 금지)" if os.name == "nt"
+        else "(여러 건은 && 로 한 번에, JSON 직접 수정 금지)")
 WD = "월화수목금토일"
 STATUS = {"todo": "", "doing": "하는 중", "waiting": "답 기다림", "done": "끝"}
 
@@ -76,11 +70,38 @@ def day(s):
     return f"{d.month}/{d.day}({WD[d.weekday()]})"
 
 
-def load():
+def read_payload():
+    """훅 입력 JSON. Claude Code 는 UTF-8 로 넘기므로 바이트로 읽어 UTF-8 로 푼다
+    (윈도우 파이프 기본값 cp949 로 읽으면 한글 프롬프트·한글 경로가 깨진다)."""
     try:
-        return json.loads(DATA.read_text(encoding="utf-8"))
+        p = json.loads(sys.stdin.buffer.read().decode("utf-8-sig", "replace"))
     except Exception:
-        return None
+        return {}
+    return p if isinstance(p, dict) else {}
+
+
+def load():
+    """할일 읽기(읽기만). (데이터, None) 또는 못 읽으면 (None, 오류).
+    파일만 없어도 못 읽은 것으로 본다(missing): 처음이라 없는지, 동기화·이동 중이라 잠깐 없는지 훅은 모른다 —
+    빈 목록으로 읽으면 Claude 에게 「전부 지움」, 돌아오면 「전부 추가」로 알리게 된다."""
+    try:
+        return core.load(missing_ok=False), None
+    except (OSError, ValueError) as e:
+        return None, e
+
+
+def missing(e):
+    """드라이브는 있는데 데이터 파일만 없음(core.load 가 offline=False 로 알려 줌)."""
+    return isinstance(e, FileNotFoundError) and getattr(e, "offline", None) is False
+
+
+def problem_text(e):
+    """할일을 못 읽었을 때 세션 시작에 한 줄(「할일 0개」로 오해하지 않게)."""
+    if isinstance(e, ValueError):
+        return "[클투두] 할일 데이터 파일 형식이 깨져 못 읽었어요 — 고치지 말고 사용자에게 알린다."
+    if core.is_offline(e):      # load 가 판단해 둔 것(네트워크 경로의 느린 확인을 되풀이하지 않게)
+        return f"[클투두] 할일 데이터 위치({core.DATA})의 드라이브가 아직 없어 못 읽었어요 — 할일이 0개인 게 아니다."
+    return f"[클투두] 할일 데이터를 지금 못 읽었어요({getattr(e, 'strerror', None) or e}) — 할일이 0개인 게 아니다."
 
 
 def is_done(it):
@@ -209,7 +230,7 @@ def session_text(d, cwd=None):
             if rest:
                 out.append(f"{c}: " + " · ".join(short(it, today) for it in rest))
     out.append(
-        f"규칙: 할일이 생김·끝남·바뀜 → 묻지 말고 바로 `{TODO_PY} …` (여러 건은 && 로 한 번에, JSON 직접 수정 금지). "
+        f"규칙: 할일이 생김·끝남·바뀜 → 묻지 말고 바로 `{TODO_PY} …` {MANY}. "
         "`done ID` · `add 분류 \"제목\" [--due 12/7|내일] [--memo …] [--project P]` · "
         "`set ID status=하는중|기다림 due=… memo=… title=…` · `list` (메모까지). "
         "「했어」는 제목 글자가 아니라 맥락으로 찾고, 후보가 여럿이면 고치지 말고 묻는다. 일부만 끝났으면 끝내지 말고 memo에 남은 것. "
@@ -223,6 +244,8 @@ def session_text(d, cwd=None):
     extra = (CONFIG.get("rules") or "").strip()   # 사람마다 다른 규칙(config.json 의 "rules")
     if extra:
         out.append("개인 규칙: " + extra)
+    if core.CONFIG_PROBLEM:                       # config.json 이 깨졌으면 알려서 사용자에게 전하게
+        out.append("[클투두] " + core.CONFIG_PROBLEM)
     return "\n".join(out)
 
 
@@ -258,11 +281,11 @@ def nudge(sid, prompt, d):
         return
     cf = STATE / (state_file(sid).stem + ".n")
     try:
-        n = int(cf.read_text()) + 1
+        n = int(cf.read_text(encoding="utf-8")) + 1
     except Exception:
         n = 1
     try:
-        cf.write_text(str(n))
+        cf.write_text(str(n), encoding="utf-8")
     except OSError:
         pass
     low = nfc(prompt).lower()
@@ -276,14 +299,18 @@ def main():
     if os.environ.get("CLTODO_OFF"):       # 측정용: 훅을 잠깐 끈다(있을 때·없을 때 비교)
         return
     mode = sys.argv[1] if len(sys.argv) > 1 else "session"
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:
-        payload = {}
-    sid = payload.get("session_id", "default")
-    cwd = payload.get("cwd")
-    d = load()
-    if d is None:
+    payload = read_payload()
+    sid = str(payload.get("session_id") or "default")
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    d, err = load()
+    if d is None:               # 못 읽음: 스냅숏·놓침 방지 세기는 그대로 둔다(옛 내용 유지 — 위젯과 같게)
+        if mode != "session":   # 세션 시작 때만 알린다(메시지마다 넣지 않음)
+            return
+        if missing(err):        # 처음 쓰는 경우를 위해 0개 글·규칙 줄은 내되 「0개」로 단정하지 않게 한 줄
+            print(session_text({"categories": list(core.DEFAULT_CATS), "items": []}, cwd))
+            print(f"[클투두] 데이터 파일이 지금 없어요({core.DATA}) — 처음이 아니면 동기화·이동 중일 수 있어요")
+        else:
+            print(problem_text(err))
         return
     if mode == "session":
         print(session_text(d, cwd))
@@ -301,7 +328,8 @@ def main():
         if t:
             print(t)
             save_state(sid, d)
-        nudge(sid, payload.get("prompt") or "", d)
+        prompt = payload.get("prompt")
+        nudge(sid, prompt if isinstance(prompt, str) else "", d)
 
 
 if __name__ == "__main__":
