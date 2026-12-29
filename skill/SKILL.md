@@ -8,7 +8,7 @@ description: 클투두(떠 있는 할일 위젯) 할일을 대화에 맞춰 한�
 할일은 **JSON 파일 하나**에 있고, 위젯·`todo.py`·Claude가 같이 고친다. Claude는 **반드시 `todo.py` 명령으로만** 고친다(JSON을 직접 고치면 위젯 쓰기와 엇갈린다).
 
 ```bash
-T="$HOME/Library/Application Support/ClTodo/bin/todo.py"   # 윈도우: python "%APPDATA%/ClTodo/bin/todo.py"
+T="$HOME/Library/Application Support/ClTodo/bin/todo.py"   # 스킬을 놓을 때 이 기기의 경로로 맞춰진다
 python3 "$T" list [--all] [--cat 분류] [--project 이름]
 python3 "$T" add <분류> "제목" [--due 12/7] [--status 하는중] [--memo "…"] [--project 이름]
 python3 "$T" done|undo|rm <id>
@@ -18,7 +18,8 @@ python3 "$T" scan [폴더…] [--depth 3]        # 할일이 적힌 파일 찾�
 python3 "$T" import <파일> [--cat 분류] [--project 이름] [--dry-run]
 python3 "$T" setup [done|declined|status]
 ```
-세션을 시작할 때 훅이 넣어 준 줄(「규칙: … `python3 "…/todo.py"` …」)에 이 기기의 실제 경로가 있다. 그 경로를 쓴다.
+세션을 시작할 때 훅이 넣어 준 「규칙:」 줄의 명령에 이 기기의 실제 실행 이름·경로가 있다. 그대로 쓴다.
+여러 건은 한 줄로 잇는다(Bash는 `&&`, PowerShell은 `;`).
 항목은 **id로** 고친다(제목 일부로도 되지만 겹치면 틀린다). 날짜는 요일을 계산해 확인한다.
 
 ## 1. 반영 (「할일 반영해」, 하루 마무리, 훅이 「반영하라」고 알렸을 때)
@@ -44,19 +45,22 @@ python3 "$T" setup [done|declined|status]
 
 1. **찾기**: `scan`을 **지금 프로젝트 폴더**에서 돌린다. 다른 곳(문서 폴더·노트 앱 폴더 등)도 볼지는 **폴더를 말해 달라고 묻고**, 말한 폴더만 본다. 홈 폴더 전체를 훑지 않는다.
 2. **목록 보여 주기**: 찾은 파일과 안 끝난 항목 수, 예시 몇 줄을 보여 주고 **어느 파일을 가져올지** 고르게 한다. 파일이 하나도 없으면 그렇게 말하고 다음으로 간다.
-3. **가져오기**: 고른 파일마다 `import --dry-run`으로 먼저 보여 주고, 좋다고 하면 `import`(분류는 묻거나 내용에 맞게, 프로젝트 파일이면 `--project`). 체크박스가 아닌 글로 적힌 할일은 읽고 하나씩 `add`한다. 원본 파일은 고치지 않는다.
+3. **가져오기**: 고른 파일마다 `import --dry-run`으로 먼저 보여 주고, 좋다고 하면 `import`(분류는 묻거나 내용에 맞게, 프로젝트 파일이면 `--project`). 체크박스가 아닌 글로 적힌 할일은 읽고 하나씩 `add`한다. 원본 파일은 고치지 않는다. 미리 보기에 「읽은 인코딩」이 나오고 제목 글자가 깨져 보이면 가져오지 말고 사용자에게 알린다.
 4. **분류**: 가져온 일에 맞는 분류가 없으면 `cats add`로 만든다(너무 잘게 나누지 않는다).
 5. **프로젝트 표시**: 이미 있는 항목 중 지금 프로젝트 일이 분명한 것에 `set <id> project=이름`. 애매하면 붙이지 않는다.
 6. `setup done`으로 기록하고, 가져온 수와 다음에 쓰는 법(「했어」라고 말하면 반영)을 두세 줄로 알린다.
 
 ## 3. 권한 물음이 자꾸 뜰 때
-`todo.py`가 프로젝트 밖에 있어 실행할 때마다 허락을 물을 수 있다. **Claude가 권한 설정을 직접 고치지 않는다.** 사용자에게 터미널에서 한 번 실행하라고 안내한다:
+`todo.py`가 프로젝트 밖에 있어 실행할 때마다 허락을 물을 수 있다. **Claude가 권한 설정을 직접 고치지 않는다.** 사용자에게 터미널에서 한 번 실행하라고 안내한다(되돌리기는 끝의 `allow`를 `disallow`로):
 ```bash
-python3 "$HOME/Library/Application Support/ClTodo/bin/claude_setup.py" allow     # 되돌리기: disallow
+python3 "$HOME/Library/Application Support/ClTodo/bin/claude_setup.py" allow
 ```
-`todo.py` 실행만 허용하는 규칙 한 줄이 `~/.claude/settings.json`에 들어간다.
+`todo.py` 실행만 허용하는 규칙이 `~/.claude/settings.json`에 들어간다.
 
 ## 4. 알아 둘 것
 - 클라우드에서 도는 세션(웹·다른 기기)은 이 컴퓨터의 파일을 못 본다 → 클투두를 쓸 수 없다. 그렇게 말해 준다.
-- `todo.py`가 없다고 나오면 설치가 안 된 것이다: 저장소의 `scripts/install.sh`(윈도우 `windows\install.ps1`)를 안내한다.
+- `todo.py`가 없다고 나오면 설치가 안 된 것이다: 저장소의 `scripts/install.sh`(윈도우는 PowerShell에 `irm https://raw.githubusercontent.com/lie-0022/cltodo/main/windows/get.ps1 | iex` 한 줄, 저장소가 있으면 `windows\install.ps1`)를 안내한다.
 - 데이터 파일이 깨졌다고 나오면 고치려 들지 말고 사용자에게 알린다(위젯도 저장을 멈춘 상태다).
+- 「데이터 위치를 열 수 없어요」면 데이터를 둔 드라이브(구글 드라이브·네트워크 드라이브 등)가 아직 안 붙은 것이다 → 할일이 0개라고 보지 말고 사용자에게 알린다.
+- 훅이 「데이터 파일이 지금 없어요」라고 알렸으면 처음 쓰는 게 아닌 한 0개라고 보지 말고, 할일을 넣기 전에 사용자에게 알린다(동기화·이동 중이면 새 파일이 생겨 엇갈릴 수 있다).
+- 「잠겨 있어요」면 위젯이나 다른 명령이 쓰는 중이다 → 잠깐 뒤 한 번 더 한다.
