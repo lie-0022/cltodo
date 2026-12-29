@@ -48,7 +48,7 @@ _py = _arg if re.fullmatch(r"[\w./][\w.:/~-]*", _arg) else ("python" if os.name 
 _here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "todo.py")
 if os.name == "nt":
     _here = _here.replace("\\", "/")
-else:
+elif "codex" not in sys.argv[3:]:   # Codex 허용 규칙은 글자 그대로 맞춰 봐서 $HOME 으로 줄이지 않는다
     _here = _here.replace(str(Path.home()), "$HOME", 1)
 TODO_PY = f'{_py} "{_here}"'
 # 여러 명령을 한 번에: 윈도우는 Claude 가 PowerShell 도구로도 돌린다(Windows PowerShell 5.1 은 && 가 문법 오류)
@@ -332,8 +332,37 @@ def main():
         nudge(sid, prompt if isinstance(prompt, str) else "", d)
 
 
+QUOTED = (("`done ID`", '`done "ID"`'), ("add 분류 ", 'add "분류" '), ("[--due 12/7|내일]", '[--due "12/7"|"내일"]'),
+          ("`set ID status=하는중|기다림 due=…", '`set "ID" status=하는중|기다림 due=…'), ("`list --cat 분류`", '`list --cat "분류"`'))
+
+
+def codex_main():
+    """Codex: 같은 글을 JSON 으로 감싸 내보낸다. 「[클투두]…」처럼 [ 로 시작하는 글을 그냥 내보내면 깨진 JSON 으로 보고 버린다."""
+    import contextlib
+    import io
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf):
+            main()
+    finally:
+        text = buf.getvalue().strip()
+        if text:
+            if sys.argv[1:2] == ["session"]:   # 샌드박스는 할일 파일(작업 폴더 밖)을 못 쓰고, 윈도우에선 파이썬도 못 연다
+                cats = (load()[0] or {}).get("categories") or core.DEFAULT_CATS
+                text += ("\n분류는 이 중에서만: " + ", ".join(nfc(c) for c in cats) + " (프로젝트 이름은 분류가 아니라 --project). "
+                         "마감이 요일이면 날짜로 계산하지 말고 --due \"금요일\" 처럼 그대로.")
+                text += "\ntodo.py 는 샌드박스 밖에서 실행해야 한다: 처음부터 권한 상승(승인)을 요청해 실행하고, 샌드박스 안에서 되풀이하지 않는다."
+                if os.name == "nt":    # Codex 는 따옴표 없이 숫자로 시작하는 낱말(1/1·396e33)이 있으면 PowerShell 명령을 못 풀어 허용 규칙이 안 맞는다
+                    for a, b in QUOTED:            # 앞쪽 보기도 같은 모양으로(섞여 있으면 따옴표 없는 쪽을 따라 할 수 있다)
+                        text = text.replace(a, b)
+                    text += (f"\n명령 모양(그대로 지킨다): 값은 번호·분류·날짜까지 모두 큰따옴표, 여러 건은 ; 로, 변수·파이프·& 없이. "
+                             f'예: {TODO_PY} done "1a2b3c"; {TODO_PY} add "일" "제목" --due "금요일"')
+            ev = "UserPromptSubmit" if sys.argv[1:2] == ["prompt"] else "SessionStart"
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": ev, "additionalContext": text}}, ensure_ascii=False))
+
+
 if __name__ == "__main__":
     try:
-        main()
+        codex_main() if "codex" in sys.argv[3:] else main()
     except Exception:
         pass  # 훅이 실패해도 대화는 막지 않는다

@@ -53,6 +53,7 @@ SAFE_PY = re.compile(r"[\w./][\w.:/~-]*")   # 띄어쓰기·따옴표 없는 한
 WRAP_MARK = "runpy.run_path"                # 래퍼 표식(WRAP 안에 있음)
 OLD_SHAPE = re.compile(r'-I "[^"]*claude_hook\.py" (session|prompt)$')   # 12/9까지 만든 모양: python -I "…/claude_hook.py" session
 OUR_HOOK = re.compile(r'(?i)[/\\]cltodo[/\\]+(?:bin|scripts)[/\\]+claude_hook\.py(?=$|[\s"\'])')   # 설치본·저장소의 훅
+CODEX_HOOK = re.compile(r'claude_hook\.py"? (?:session|prompt) \S+ codex$')   # codex_setup.py 가 만드는 모양(윈도우는 따옴표·래퍼 없음, 어느 폴더든)
 # 등록된 훅에서 실행 이름을 가져올 때는 파이썬 이름만(cd·bash·uv 같은 첫 낱말을 쓰면 -I 에서 코드 2 → 프롬프트가 막힌다)
 PY_NAME = re.compile(r"(?i)(?:pyw?|pythonw?(?:3(?:\.\d+)?)?)(?:\.exe)?")
 RULE = re.compile(r'Bash\(([^\s"]+) "([^"]+)":\*\)|PowerShell\(([^\s"]+) "([^"]+)" \*\)')   # allow 가 만드는 모양
@@ -152,7 +153,8 @@ def ours(c):
     """클투두가 만든 훅 명령인지: ① 래퍼 표식과 claude_hook.py ② 옛 모양 `python -I ".../claude_hook.py" session`
     ③ 경로가 …/ClTodo/bin/claude_hook.py · …/cltodo/scripts/claude_hook.py. claude_hook.py 는 흔한 이름이라
     글자만 보고 고르면 다른 도구의 훅을 지우거나 그 첫 낱말(cd·bash…)을 실행 이름으로 쓰게 된다."""
-    return MARK in c.lower() and (WRAP_MARK in c or bool(OLD_SHAPE.search(c)) or bool(OUR_HOOK.search(c)))
+    return MARK in c.lower() and (WRAP_MARK in c or bool(OLD_SHAPE.search(c)) or bool(OUR_HOOK.search(c))
+                                    or bool(CODEX_HOOK.search(c)))
 
 
 def mine(h):

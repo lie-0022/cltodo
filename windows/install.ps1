@@ -1,5 +1,6 @@
 ﻿# 클투두 설치·업데이트 (윈도우). PowerShell에서:  powershell -ExecutionPolicy Bypass -File windows\install.ps1
 #   git 없이 한 줄로:  irm https://raw.githubusercontent.com/lie-0022/cltodo/main/windows/get.ps1 | iex
+#   -NoCodex    Codex(GPT) 연결은 빼고
 #   -NoClaude   Claude 연결은 빼고(이미 켠 연결은 그대로 — 끄려면 claude_setup.py uninstall)
 #   -NoLaunch   파일만 놓고 켜지는 않음
 #   -Yes / -No  물음(처음 설정 · 꺼 둔 Claude 연결 다시 켜기)에 미리 답함. 안 주면 터미널에서 한 번 묻고, 물을 수 없으면(창 없이 실행)
@@ -28,7 +29,7 @@
 # 위젯을 다시 켠 뒤에 적어서 메뉴 「업데이트」로 다시 켜진 위젯이 읽는다
 [CmdletBinding()]   # 모르는 옵션(오타)이면 아무것도 안 하고 멈춤 — 오타 난 -TestRoot 로 진짜 설치가 되지 않게
 param(
-    [switch]$NoClaude, [switch]$NoLaunch, [switch]$Yes, [switch]$No, [switch]$Update,
+    [switch]$NoClaude, [switch]$NoCodex, [switch]$NoLaunch, [switch]$Yes, [switch]$No, [switch]$Update,
     [string]$Version,
     [ValidateNotNullOrEmpty()][string]$Log,
     [ValidateNotNullOrEmpty()][string]$TestRoot,
@@ -754,6 +755,7 @@ $watch = if ($persist["CLTODO_HOME"]) { Get-HomeDir $persist["CLTODO_HOME"] } el
 $files = [ordered]@{
     "cltodo.pyw" = "windows\cltodo.pyw"; "uninstall.ps1" = "windows\uninstall.ps1"; "get.ps1" = "windows\get.ps1"
     "todo.py" = "scripts\todo.py"; "claude_hook.py" = "scripts\claude_hook.py"; "claude_setup.py" = "scripts\claude_setup.py"
+    "codex_setup.py" = "scripts\codex_setup.py"
     "skill\SKILL.md" = "skill\SKILL.md"
 }
 $missing = @($files.Values | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_)) })
@@ -814,7 +816,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $stage "version.txt"), $Version + "`r`n", $utf8)
 } catch { Fail "새 파일을 놓지 못했어요: $($_.Exception.Message)" }
 $chk = Invoke-Native $py.Exe (@("-c", "import sys; [compile(open(f, 'rb').read(), f, 'exec') for f in sys.argv[1:]]") +
-    @("cltodo.pyw", "todo.py", "claude_hook.py", "claude_setup.py" | ForEach-Object { Join-Path $stage $_ }))
+    @("cltodo.pyw", "todo.py", "claude_hook.py", "claude_setup.py", "codex_setup.py" | ForEach-Object { Join-Path $stage $_ }))
 if ($chk.Code -ne 0) {
     foreach ($l in $chk.Out) { Say "  $l" }
     Fail ("새 파일 검사에서 오류가 났어요(아무것도 안 바꿨어요): " + (@($chk.Out | Where-Object { "$_".Trim() }) | Select-Object -Last 1))
@@ -844,7 +846,20 @@ if ($doClaude -and -not (Test-Path -LiteralPath (Split-Path -Parent $settings)) 
     Say "  Claude Code가 없어서 Claude 연결은 건너뛰었어요(나중에 Claude Code를 깔고 이 설치를 다시 실행하면 켤지 물어봐요)."
     $doClaude = $false
 }
+# Codex(GPT): 이 PC에 있을 때만. 전에 Codex 연결이 되는 판을 깔았는데 꺼져 있으면 사용자가 끈 것, 업데이트는 켜진 것만 새것으로 맞춘다
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+# (시험) -TestRoot 에서는 CLTODO_TEST_CODEX 가 있을 때만(가짜 USERPROFILE·CODEX_HOME 과 같이 쓴다)
+$doCodex = -not $NoCodex -and (-not $TestRoot -or $env:CLTODO_TEST_CODEX) -and
+    ((Test-Path -LiteralPath $codexHome) -or [bool](Get-Command codex -ErrorAction SilentlyContinue))
+if ($doCodex) {
+    $cx = Invoke-Native $py.Exe @((Join-Path $stage "codex_setup.py"), "status")
+    if (("$($cx.Out | Select-Object -Last 1)".Trim() -eq "off") -and ($Update -or (Test-Path -LiteralPath (Join-Path $bin "codex_setup.py")))) {
+        $doCodex = $false
+        if (-not $Update) { Say "  Codex 연결은 꺼 둔 그대로예요." }
+    }
+}
 $more = @()
+$cxMore = @()
 $claude = $null
 $skillOn = $false
 $unsure = $false
@@ -887,7 +902,9 @@ if ($doClaude) {
         if (-not $on) { $doClaude = $false }
     }
 }
-if ($doClaude) {
+if ($doCodex -and "$($py.Hook)" -notmatch '\s') { $cxMore = @("--python", $py.Hook) }
+elseif ($doCodex) { $cxMore = if ($more -contains "--python") { @("--python", $more[[array]::IndexOf($more, "--python") + 1]) } else { @("--python", "python") } }
+if ($doClaude -or $doCodex) {
     # 처음 설정: 한 번만 묻는다. 물을 수 없으면 기록하지 않고 둔다 → 다음 Claude 대화에서 한 번 묻는다
     $st = Invoke-Native $py.Exe @((Join-Path $stage "todo.py"), "setup", "status")
     foreach ($l in $st.Out) { if ("$l".Trim() -match '^클투두: ') { Say "  $("$l".Trim())" } }   # config.json 을 못 읽음 등
@@ -900,8 +917,8 @@ if ($doClaude) {
         elseif (Test-CanAsk) {
             Say ""
             Say "처음 설정을 할까요?"
-            Say "  1) Claude가 todo.py 를 실행할 때 매번 허락을 묻지 않게 허용 규칙 추가"
-            Say "  2) 다음 Claude 대화에서, 이미 적어 둔 할일(TODO.md, 메모의 체크박스)을 찾아 목록으로 보여 주고 고른 것만 가져오기"
+            Say "  1) Claude·Codex가 todo.py 를 실행할 때 매번 허락을 묻지 않게 허용 규칙 추가"
+            Say "  2) 다음 대화에서, 이미 적어 둔 할일(TODO.md, 메모의 체크박스)을 찾아 목록으로 보여 주고 고른 것만 가져오기"
             Say "  3) 할일에 프로젝트 이름 붙이기"
             $ans = Get-Answer (Ask "한 번에 진행할까요? [Y/n]")
         }
@@ -976,6 +993,24 @@ try {
         }
     }
     try { Set-AppEntry $Version } catch { Say "  앱 목록(설정 > 앱)에 넣지 못했어요: $($_.Exception.Message)" }
+
+    # Codex 연결. 허용 규칙은 처음 설정에 「예」라고 했을 때만
+    if ($doCodex) {
+        $cxSetup = Join-Path $bin "codex_setup.py"
+        $cxCmds = @("install"); if ($state -eq "pending" -and $ans -eq "y") { $cxCmds += "allow" }
+        $cxOk = $true
+        foreach ($c in $cxCmds) {
+            $r = Invoke-Native $py.Exe (@($cxSetup, $c) + $cxMore)
+            foreach ($l in $r.Out) { Say "  $l" }
+            if ($r.Code -ne 0) { $cxOk = $false; Say "  Codex 연결 중 오류(코드 $($r.Code)) — 위젯은 그대로 써요." }
+        }
+        foreach ($l in (Invoke-Native $py.Exe @($cxSetup, "hint")).Out) { Say "  $l" }
+        # Claude 가 없는 사람의 처음 설정 답은 여기서 적는다(있으면 아래 Claude 쪽이 적음). 허용 규칙을 못 넣었으면 안 적어 다음에 다시 묻는다
+        if (-not $doClaude -and $state -eq "pending") {
+            if ($ans -eq "y" -and $cxOk) { Set-SetupAnswer "consented" }
+            elseif ($ans -eq "n") { Set-SetupAnswer "declined" }
+        }
+    }
 
     # Claude 연결(물을 것은 2-1 에서 이미 물었다)
     if ($doClaude) {

@@ -1,6 +1,6 @@
 # 클투두 (ClTodo)
 
-다른 앱으로 넘어가도 화면 위에 늘 떠 있는 작은 할일 창. **Claude Code와 연결**되어, 대화 중에 생긴 일·끝낸 일이 저절로 반영된다.
+다른 앱으로 넘어가도 화면 위에 늘 떠 있는 작은 할일 창. **Claude Code·Codex(ChatGPT)와 연결**되어, 대화 중에 생긴 일·끝낸 일이 저절로 반영된다.
 
 - 맥: 네이티브 앱(Swift, 메뉴바 아이콘)
 - 윈도우: 파이썬 Tkinter 위젯(따로 깔 것 없음, 파이썬만)
@@ -36,6 +36,9 @@
 - **cltodo 스킬**: 「할일 반영해」「할일 정리해」라고 하면 대화를 처음부터 훑어 끝난 일·새 일·바뀐 일을 한꺼번에 맞춘다(설치할 때 `~/.claude/skills/cltodo`에 놓인다)
 - **되돌리기**: 잘못 끝낸 것은 위젯 「끝낸 것」에서 다시 누르면 된다(7일 동안 보임)
 
+### Codex(ChatGPT)
+이 컴퓨터에 Codex가 있으면 설치할 때 같은 훅 2개(`~/.codex/hooks.json`)와 스킬(`~/.agents/skills/cltodo`)을 놓는다. **새 훅은 Codex가 바로 돌리지 않으니 한 번 승인해야 한다**(터미널 `/hooks` · 앱 설정 > Hooks). 할일 파일은 하나라 Claude와 Codex를 같이 써도 된다. 빼려면 `install.sh --no-codex` / `install.ps1 -NoCodex`, 이미 켠 것은 `codex_setup.py uninstall`. 위 토큰 표는 Claude에서 잰 값이다.
+
 ### 처음 설정 (한 번만 묻는다)
 설치 끝에 터미널에서 한 번 묻는다. 「예」라고 하면:
 1. Claude가 `todo.py`를 실행할 때 매번 허락을 묻지 않게 **허용 규칙**을 넣는다(`todo.py` 실행만 — 경로 모양마다 한 줄씩, 윈도우는 Bash·PowerShell 도구용까지. 되돌리기 `claude_setup.py disallow`). 규칙을 넣지 못하면(예: `settings.json` 형식 오류) 답을 적지 않고 그대로 칠 명령을 보여 준다 — 고친 뒤 설치를 다시 하면 다시 묻는다
@@ -48,6 +51,7 @@
 - **클라우드에서 도는 대화**(웹·다른 기기)는 이 컴퓨터의 파일을 못 봐서 클투두를 쓸 수 없다
 
 ## 설치
+**AI에게 맡기기(가장 쉬움)**: [설치 프롬프트](docs/SETUP_PROMPT.md)를 Claude Code나 Codex에 붙여 넣는다.
 
 ### 맥 (macOS 14 이상, Apple Silicon)
 ```bash

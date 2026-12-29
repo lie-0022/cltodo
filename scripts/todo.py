@@ -17,7 +17,7 @@
 
 add·set 에 --project 이름 / project=이름 으로 어느 프로젝트 일인지 붙일 수 있다(list --project 이름).
 
-마감: 12/7, 2026-12-07, 오늘, 내일, 모레, 없음
+마감: 12/7, 2026-12-07, 오늘, 내일, 모레, 금요일(다가오는 금요일, 오늘 포함), 없음
 상태: 할일(todo) · 하는중(doing) · 기다림/답기다림(waiting) · 끝(done)
 분류는 앞부분만 써도 된다(예: 회 → 회사).
 안 되면 이유를 한국어로 알리고 코드 1로 끝난다(잠겨 있음·데이터 위치를 못 엶·파일 형식이 깨짐 등).
@@ -292,6 +292,9 @@ def parse_due(s):
         return (t + dt.timedelta(days=1)).isoformat()
     if s == "모레":
         return (t + dt.timedelta(days=2)).isoformat()
+    m = re.fullmatch(r"([월화수목금토일])요일", s)
+    if m:                       # AI 가 요일을 날짜로 바꾸다 틀리지 않게 요일 그대로 받는다
+        return (t + dt.timedelta(days=(WD.index(m[1]) - t.weekday()) % 7)).isoformat()
     try:
         m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)
         if m:
@@ -304,7 +307,7 @@ def parse_due(s):
             return d.isoformat()
     except ValueError:      # 13/40 처럼 없는 날짜
         pass
-    sys.exit(f"마감 형식을 모르겠어요: {s}  (예: 12/7, 2026-12-07, 오늘, 내일, 없음)")
+    sys.exit(f"마감 형식을 모르겠어요: {s}  (예: 12/7, 2026-12-07, 오늘, 내일, 금요일, 없음)")
 
 
 def parse_status(s):

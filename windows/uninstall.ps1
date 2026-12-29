@@ -294,6 +294,17 @@ if ($TestRoot -and -not $ClaudeSettings) {
     if (Test-Path -LiteralPath $skillDir) { Say "  cltodo 스킬 폴더를 지우지 못했어요: $skillDir" }
 }
 
+# 3-1) Codex 연결 끄기(훅·스킬·허용 규칙). 훅이 남으면 bin 도 남긴다(훅이 가리키는 파일이 없어지지 않게)
+$cxSetup = Join-Path $bin "codex_setup.py"
+if (-not $TestRoot -and (Test-Path -LiteralPath $cxSetup)) {
+    $cxPy = Find-AnyPython
+    if ($cxPy) {
+        $r = Invoke-Native $cxPy @($cxSetup, "uninstall")
+        foreach ($l in $r.Out) { Say "  $l" }
+        if ($r.Code -ne 0) { $claudeOk = $false }
+    } else { $claudeOk = $false }
+}
+
 # 4) 파일·앱 목록
 $code = 0
 if ($claudeOk) {
