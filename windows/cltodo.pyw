@@ -3339,7 +3339,10 @@ class App:
             self._pet_job = self.root.after(500, self.draw_pet)
             return
         t = time.time() if t is None else t
-        cv.delete("all")
+        ops = []                 # 그릴 도형 (종류, 좌표, 모양) — 끝에서 pet_paint 가 한꺼번에 놓는다
+
+        def put(kind, *xy, **o):
+            ops.append((kind, xy[0] if len(xy) == 1 else xy, o))
         side = max(cv.winfo_width(), 40)
         u = side / 76
         n = len(self.store.urgent())
@@ -3357,9 +3360,9 @@ class App:
 
         def rr(x0, y0, x1, y1, rad, fill):
             if boxy:   # 네모(개발자 도구): 예전 윈도우 캐릭터 그대로(2차 곡선 — 모서리가 반만 둥글다)
-                cv.create_polygon(tk_smooth_points(x0, y0, x1, y1, rad), smooth=True, fill=fill, outline="")
+                put("polygon", tk_smooth_points(x0, y0, x1, y1, rad), smooth=True, fill=fill, outline="")
             else:      # 둥글게: 맥 Buddy 와 같은 원호
-                cv.create_polygon(rr_points(x0, y0, x1, y1, rad), fill=fill, outline="")
+                put("polygon", rr_points(x0, y0, x1, y1, rad), fill=fill, outline="")
         sw = (34 - lift / u * 1.6) * u
         # 그림자: 맥은 검정 18% 반투명. 투명색으로 뚫은 창은 반투명을 못 그려 회색 덩어리로 보였다(12/10 점검) →
         # 검정 점을 4개에 1개만 찍는다(점 사이로 바탕이 비침). 타원은 점무늬가 안 먹어서(윈도우 Tk) 꼭짓점으로 그린다
@@ -3367,7 +3370,7 @@ class App:
         for i in range(24):
             a_ = 2 * math.pi * i / 24
             pts += [cx + sw / 2 * math.cos(a_), ground + 0.5 * u + 2.5 * u * math.sin(a_)]
-        cv.create_polygon(pts, fill="black", stipple="gray25", outline="")
+        put("polygon", pts, fill="black", stipple="gray25", outline="")
         for i, dx in enumerate((-10, 10)):
             k = math.sin(t * speed + (math.pi if i else 0)) * 1.6 * u
             fy = ground - 8 * u - lift * 0.5 + k
@@ -3386,18 +3389,19 @@ class App:
             ex = cx + dx * u + look
             if n or blink:
                 h = 1.6 * u if blink else 9 * u
-                cv.create_oval(ex - 3 * u, ey - h / 2, ex + 3 * u, ey + h / 2, fill=dark, outline="")
+                put("oval", ex - 3 * u, ey - h / 2, ex + 3 * u, ey + h / 2, fill=dark, outline="")
             else:      # 급한 일 없음 → 눈웃음
-                cv.create_arc(ex - 4 * u, ey - 2 * u, ex + 4 * u, ey + 6 * u, start=20, extent=140,
+                put("arc", ex - 4 * u, ey - 2 * u, ex + 4 * u, ey + 6 * u, start=20, extent=140,
                               style="arc", outline=dark, width=max(2, round(2.6 * u)))
-            cv.create_oval(cx + dx * 1.8 * u - 3.5 * u + look * 0.5, ey + 6 * u,
+            put("oval", cx + dx * 1.8 * u - 3.5 * u + look * 0.5, ey + 6 * u,
                            cx + dx * 1.8 * u + 3.5 * u + look * 0.5, ey + 10 * u, fill="#f6947f", outline="")
         if n:
             r0 = 9 * u
             bx, by = side - r0 - 3 * u, r0 + 3 * u
-            (cv.create_rectangle if boxy else cv.create_oval)(bx - r0, by - r0, bx + r0, by + r0, fill="#db2929",
+            put("rectangle" if boxy else "oval", bx - r0, by - r0, bx + r0, by + r0, fill="#db2929",
                                                              outline="white", width=max(1, round(1.5 * u)))
-            cv.create_text(bx, by, text=str(n), fill="white", font=(FONT, -max(9, round(11 * u)), "bold"))
+            put("text", bx, by, text=str(n), fill="white", font=(FONT, -max(9, round(11 * u)), "bold"))
+        pet_paint(cv, ops)
         if not once:
             self._pet_job = self.root.after(33, self.draw_pet)
 
@@ -3934,6 +3938,31 @@ def mix(a, b, t):
     pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
     pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * t) for x, y in zip(pa, pb))
+
+
+def pet_paint(cv, ops):
+    """캐릭터 도형을 놓는다. 매번 지우고 새로 만들지 않고, 만들어 둔 도형의 좌표·모양만 바꾼다.
+    Tk 9.0.4 캔버스는 도형을 만들고 지울 때마다 약 80바이트가 새서(종류와 무관), 초당 30번 새로 그리던 때는
+    사흘에 4.5GB 까지 불었다(12/29 측정). 도형 구성(눈 모양·배지 유무)이 바뀌면 그 구성의 묶음을 한 번만 만들어 두고
+    안 쓰는 묶음은 숨긴다. 구성은 몇 가지뿐이라 더 늘지 않는다."""
+    sets = cv.__dict__.setdefault("_pet_sets", {})
+    sig = tuple(k for k, _, _ in ops)
+    prev = getattr(cv, "_pet_sig", None)
+    if prev is not None and prev != sig:
+        for i, _ in sets[prev]:
+            cv.itemconfigure(i, state="hidden")
+    items = sets.get(sig)
+    if items is None:
+        sets[sig] = [(getattr(cv, "create_" + k)(*xy, **o), o) for k, xy, o in ops]
+    else:
+        for n, ((i, old), (_, xy, o)) in enumerate(zip(items, ops)):
+            cv.coords(i, *xy)
+            if o != old:
+                cv.itemconfigure(i, **o)
+                items[n] = (i, o)
+            if prev != sig:
+                cv.itemconfigure(i, state="normal")
+    cv._pet_sig = sig
 
 
 def rr_points(x0, y0, x1, y1, r):
